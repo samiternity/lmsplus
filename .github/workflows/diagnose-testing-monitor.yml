@@ -18,79 +18,84 @@ jobs:
         with:
           credentials_json: ${{ secrets.GCP_SA_KEY_TESTING }}
       - uses: google-github-actions/setup-gcloud@v2
-      - name: Read sanitized scrape timings and assignment failure categories
+      - name: Verify and fix CPU allocation on the testing canary
         shell: bash
         run: |
-          umask 077
-          entries=$(mktemp)
-          service=$(mktemp)
-          trap 'rm -f "$entries" "$service"' EXIT
-          gcloud run services describe university-portal-test --project=unitrack-testing --region=us-central1 --format=json > "$service"
-          gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="university-portal-test" AND resource.labels.revision_name="university-portal-test-00121-hhn" AND (textPayload:"University refresh datasets=" OR textPayload:"LMS assignments wait" OR textPayload:"Assignments.php" OR textPayload:"Concurrent LMS assignments" OR jsonPayload.operation="fetch_and_cache_assignments" OR jsonPayload.operation="get_assignments_options" OR jsonPayload.operation="fetch_assignments" OR jsonPayload.message:"Failed to fetch course" OR jsonPayload.message:"Error fetching assignments" OR httpRequest.requestUrl:"/refresh-all-data")' --project=unitrack-testing --freshness=3h --limit=200 --format=json > "$entries"
-          python3 - "$entries" "$service" <<'PYTHON'
+          python3 - <<'PYTHON'
           import json
           import re
-          import sys
-          from urllib.parse import urlsplit
+          import subprocess
+          from urllib.request import urlopen
 
-          with open(sys.argv[2]) as handle:
-              service = json.load(handle)
-          annotations = service["spec"]["template"]["metadata"].get("annotations", {})
-          cpu_mode = annotations.get("run.googleapis.com/cpu-throttling", "true")
-          print("CPU outside requests:", "allocated" if cpu_mode == "false" else "throttled")
+          service = "university-portal-test"
+          project = "unitrack-testing"
+          region = "us-central1"
 
-          reasons = {
-              "COURSE_FETCH_ERROR": "course fetch error",
-              "different course": "wrong course HTML",
-              "course context could not be verified": "course context missing",
-              "assignment table was not recognized": "assignment table missing",
-              "Failed to save assignments snapshot": "snapshot write failure",
-              "NO_SEMESTERS": "semester options missing",
-              "NO_COURSES": "course options missing",
-              "GET_OPTIONS_ERROR": "options request failure",
-              "Failed to fetch course": "course fetch failure",
-              "Session expired": "LMS session expired",
-              "Timeout": "request timeout",
-              "survey": "survey gate",
-          }
-          metrics = [
-              re.compile(r"University refresh datasets=([a-z_,]+) outcome=([a-zA-Z_]+) elapsed_ms=(\d+)"),
-              re.compile(r"LMS assignments wait outcome=(completed|failed|timeout) elapsed_ms=(\d+)"),
-          ]
-          with open(sys.argv[1]) as handle:
-              entries = json.load(handle)
-          for entry in reversed(entries):
-              timestamp = entry.get("timestamp", "")
-              if not re.fullmatch(r"[0-9TZ:.-]+", timestamp):
-                  continue
-              data = entry.get("jsonPayload", {})
-              message = entry.get("textPayload") or data.get("message") or ""
-              for pattern in metrics:
-                  match = pattern.search(message)
-                  if match:
-                      print(timestamp, match[0])
-                      break
-              else:
-                  http = entry.get("httpRequest", {})
-                  if urlsplit(http.get("requestUrl", "")).path == "/refresh-all-data":
-                      print(timestamp, "full refresh triggered")
-                  elif match := re.search(r"Assignments[.]php.* HTTP/[0-9.]+[\"] (\d{3})", message):
-                      print(timestamp, "LMS assignment page HTTP", match[1])
-                  elif data.get("operation") in {"get_assignments_options", "fetch_and_cache_assignments", "fetch_assignments"}:
-                      operation = data["operation"]
-                      if "duration=" in message:
-                          has_duration = re.search(r"duration=(\d+(?:[.]\d+)?)", message)
-                      else:
-                          has_duration = None
-                      if isinstance(data.get("duration"), (float, int)):
-                          print(timestamp, operation, "seconds", data["duration"])
-                      elif has_duration:
-                          print(timestamp, operation, "seconds", has_duration[1])
-                      else:
-                          print(timestamp, operation)
-                  else:
-                      for marker, reason in reasons.items():
-                          if marker.lower() in message.lower():
-                              print(timestamp, reason)
-                              break
+          def gcloud(*args):
+              return subprocess.check_output(
+                  ["gcloud", "run", "services", *args, "--project", project, "--region", region],
+                  text=True,
+              )
+
+          def snapshot():
+              return json.loads(gcloud("describe", service, "--format=json"))
+
+          def check_canary(config):
+              template = config["spec"]["template"]
+              env = {item["name"]: item.get("value") for item in template["spec"]["containers"][0]["env"]}
+              if any(env.get(key) != value for key, value in {
+                  "APP_ENV": "testing", "LMS_FAST_SCRAPE": "true", "LMS_TEST_PROXY_PROVIDER": "WORKER",
+              }.items()):
+                  raise SystemExit("The testing scraper canary settings do not match.")
+              annotations = template["metadata"].get("annotations", {})
+              service_annotations = config["metadata"].get("annotations", {})
+              minimums = [annotations.get("autoscaling.knative.dev/minScale", "0"),
+                          service_annotations.get("run.googleapis.com/minScale", "0")]
+              if any(int(value) != 0 for value in minimums):
+                  raise SystemExit("The testing service has a nonzero minimum instance setting.")
+              return annotations.get("run.googleapis.com/cpu-throttling", "true")
+
+          def ready_revision(config):
+              status = config["status"]
+              revision = status["latestReadyRevisionName"]
+              if not re.fullmatch(r"university-portal-test-[a-z0-9-]+", revision):
+                  raise SystemExit("Unexpected testing revision.")
+              if revision != status["latestCreatedRevisionName"]:
+                  raise SystemExit("A newer testing revision is deploying.")
+              return revision
+
+          def confirm_traffic(config, revision):
+              if sum(entry.get("percent", 0) for entry in config["status"]["traffic"]
+                     if entry.get("revisionName") == revision) != 100:
+                  raise SystemExit(f"Expected {revision} to serve all testing traffic.")
+
+          before = snapshot()
+          previous = ready_revision(before)
+          confirm_traffic(before, previous)
+          if check_canary(before) == "false":
+              print(f"{previous} already has CPU allocated outside requests. No settings changed.")
+              raise SystemExit(0)
+          print(f"Confirmed {previous} throttles CPU outside requests and has a zero minimum.", flush=True)
+
+          gcloud("update", service, "--no-cpu-throttling", "--no-traffic", "--quiet")
+          candidate = snapshot()
+          revision = ready_revision(candidate)
+          if revision == previous or check_canary(candidate) != "false":
+              raise SystemExit("The candidate did not enable background CPU.")
+          confirm_traffic(candidate, previous)
+
+          try:
+              gcloud("update-traffic", service, "--to-revisions", f"{revision}=100", "--quiet")
+              live = snapshot()
+              confirm_traffic(live, revision)
+              if check_canary(live) != "false":
+                  raise SystemExit("Background CPU was not enabled after cutover.")
+              with urlopen("https://unitrack-testing.web.app/auth/login", timeout=20) as response:
+                  if response.status != 200:
+                      raise SystemExit("The testing login smoke check failed.")
+          except BaseException:
+              gcloud("update-traffic", service, "--to-revisions", f"{previous}=100", "--quiet")
+              raise
+
+          print(f"Verified {revision}: 100% testing traffic, CPU allocated outside requests, zero minimum, login HTTP 200.")
           PYTHON
