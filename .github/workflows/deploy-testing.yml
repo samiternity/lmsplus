@@ -4,6 +4,14 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      scrape_proxy:
+        description: Proxy for the manual scrape-speed comparison
+        type: choice
+        default: WORKER
+        options:
+          - WORKER
+          - SUPABASE
 
 jobs:
   deploy-testing:
@@ -11,6 +19,8 @@ jobs:
     if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/testing-scrape-speed')
     runs-on: ubuntu-latest
     environment: testing
+    env:
+      TEST_PROXY_PROVIDER: ${{ github.ref == 'refs/heads/codex/testing-scrape-speed' && (inputs.scrape_proxy || 'WORKER') || vars.TESTING_LMS_TEST_PROXY_PROVIDER }}
     permissions:
       contents: read
       id-token: write
@@ -90,35 +100,53 @@ jobs:
       - name: Verify the testing proxy accepts the refresh action
         if: github.ref == 'refs/heads/codex/testing-scrape-speed'
         env:
-          TESTING_PROXY_KEY: ${{ secrets.TESTING_LMS_WORKER_PROXY_KEY }}
+          WORKER_ORIGIN: ${{ vars.TESTING_LMS_WORKER_ORIGIN }}
+          WORKER_KEY: ${{ secrets.TESTING_LMS_WORKER_PROXY_KEY }}
+          SUPABASE_ORIGIN: ${{ vars.TESTING_LMS_SUPABASE_ORIGIN }}
+          SUPABASE_KEY: ${{ secrets.TESTING_LMS_SUPABASE_PROXY_KEY }}
         run: |
           python3 - <<'PYTHON'
           import http.client
           import json
           import os
+          import re
 
-          conn = http.client.HTTPSConnection('unitrack-app-testing.iamsamihome.workers.dev', timeout=10)
-          conn.request('POST', '/?macro=true', json.dumps({
+          provider = os.environ['TEST_PROXY_PROVIDER']
+          proxies = {
+              'WORKER': ('unitrack-app-testing.iamsamihome.workers.dev', '/'),
+              'SUPABASE': ('tidtrkymhylyfdphkmqf.supabase.co', '/functions/v1/proxy'),
+          }
+          if provider not in proxies:
+              raise SystemExit('Select a supported proxy for the testing comparison.')
+          host, path = proxies[provider]
+          if os.environ[f'{provider}_ORIGIN'].rstrip('/') != f'https://{host}':
+              raise SystemExit('The selected proxy must use its dedicated testing origin.')
+          key = os.environ[f'{provider}_KEY']
+          if not re.fullmatch(r'[0-9a-fA-F]{64}', key):
+              raise SystemExit('The selected testing proxy is missing its service key.')
+          conn = http.client.HTTPSConnection(host, timeout=10)
+          endpoint = f'{path}?macro=true'
+          conn.request('POST', endpoint, json.dumps({
               'action': 'refresh', 'username': 'synthetic', 'session': {}, 'datasets': [],
           }), headers={
               'Content-Type': 'application/json',
-              'X-LMS-Proxy-Key': os.environ['TESTING_PROXY_KEY'],
+              'X-LMS-Proxy-Key': key,
           })
           response = conn.getresponse()
           if response.status != 400 or json.loads(response.read()).get('error_code') != 'INVALID_DATASETS':
-              raise SystemExit('The testing Worker did not recognize the refresh action.')
-          conn.request('POST', '/?macro=true', json.dumps({
+              raise SystemExit('The selected testing proxy did not recognize the refresh action.')
+          conn.request('POST', endpoint, json.dumps({
               'action': 'refresh', 'username': 'synthetic',
               'session': {'cms': {}, 'lms': {}}, 'datasets': ['profile'],
           }), headers={
               'Content-Type': 'application/json',
-              'X-LMS-Proxy-Key': os.environ['TESTING_PROXY_KEY'],
+              'X-LMS-Proxy-Key': key,
           })
           response = conn.getresponse()
           result = json.loads(response.read())
           if response.status != 403 or result != {'error_code': 'SESSION_LOST', 'stage': 'saved_cookies'}:
-              raise SystemExit('The testing Worker did not report cookie validation failure.')
-          print('Verified the testing Worker reports the session failure stage without contacting CMS.')
+              raise SystemExit('The selected testing proxy did not report cookie validation failure.')
+          print(f'Verified the testing {provider} proxy reports the session failure stage without contacting CMS.')
           PYTHON
 
       - name: Build and Deploy to Cloud Run
@@ -139,7 +167,7 @@ jobs:
             APP_ENV=testing
             LMS_FAST_SCRAPE=${{ github.ref == 'refs/heads/codex/testing-scrape-speed' && 'true' || 'false' }}
             TESTING_LOGIN_ALLOWLIST=${{ env.TESTING_LOGIN_ALLOWLIST }}
-            LMS_TEST_PROXY_PROVIDER=${{ github.ref == 'refs/heads/codex/testing-scrape-speed' && 'WORKER' || vars.TESTING_LMS_TEST_PROXY_PROVIDER }}
+            LMS_TEST_PROXY_PROVIDER=${{ env.TEST_PROXY_PROVIDER }}
             LMS_WORKER_ORIGIN=${{ vars.TESTING_LMS_WORKER_ORIGIN }}
             LMS_WORKER_PROXY_KEY=${{ secrets.TESTING_LMS_WORKER_PROXY_KEY }}
             LMS_SUPABASE_ORIGIN=${{ vars.TESTING_LMS_SUPABASE_ORIGIN }}
@@ -189,6 +217,7 @@ jobs:
         run: |
           python3 - <<'PYTHON'
           import json
+          import os
           import subprocess
 
           service = json.loads(subprocess.check_output([
@@ -201,7 +230,8 @@ jobs:
                         if entry.get('revisionName') == revision)
           env = {item['name']: item.get('value')
                  for item in service['spec']['template']['spec']['containers'][0]['env']}
-          expected = {'APP_ENV': 'testing', 'LMS_FAST_SCRAPE': 'true', 'LMS_TEST_PROXY_PROVIDER': 'WORKER'}
+          provider = os.environ['TEST_PROXY_PROVIDER']
+          expected = {'APP_ENV': 'testing', 'LMS_FAST_SCRAPE': 'true', 'LMS_TEST_PROXY_PROVIDER': provider}
           if traffic != 100 or status['latestCreatedRevisionName'] != revision:
               raise SystemExit('The new testing revision is not ready and serving all testing traffic.')
           if any(env.get(name) != value for name, value in expected.items()):
@@ -209,7 +239,7 @@ jobs:
           annotations = service['spec']['template']['metadata'].get('annotations', {})
           if annotations.get('run.googleapis.com/cpu-throttling') != 'false':
               raise SystemExit('The testing revision must keep CPU available to background jobs.')
-          print(f'Verified {revision} serves 100% of testing traffic with background CPU and session reuse enabled.')
+          print(f'Verified {revision} serves 100% of testing traffic with {provider}, background CPU and session reuse enabled.')
           PYTHON
 
       - name: Deploy Firebase Hosting
