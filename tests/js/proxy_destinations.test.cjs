@@ -23,7 +23,7 @@ function proxy(source, fetch, env = {LMS_PROXY_SERVICE_KEY: serviceKey, DOWNLOAD
   let handle;
   const context = vm.createContext({
     Request, Response, Headers, URL, URLSearchParams, TextEncoder, TextDecoder,
-    Blob, DecompressionStream, crypto: webcrypto, atob, setTimeout, clearTimeout,
+    Blob, DecompressionStream, AbortSignal, crypto: webcrypto, atob, setTimeout, clearTimeout,
     serve: fn => { handle = fn; },
     Deno: {env: {get: key => env[key]}},
     fetch: (input, init) => {
@@ -44,11 +44,11 @@ function transparent(handle, target, follow = false) {
   return handle(new Request(url, {headers: {Cookie: 'session=synthetic', [serviceHeader]: serviceKey}}));
 }
 
-function macro(handle, action) {
+function macro(handle, action, fields = {}) {
   return handle(new Request('https://proxy.example.test/?macro=true', {
     method: 'POST',
     headers: {[serviceHeader]: serviceKey},
-    body: JSON.stringify({action, username: 'synthetic-user', password: 'synthetic-password'})
+    body: JSON.stringify({action, username: 'synthetic-user', password: 'synthetic-password', ...fields})
   }));
 }
 
@@ -57,6 +57,88 @@ const viewstate = ['__VIEWSTATE', '__VIEWSTATEGENERATOR', '__EVENTVALIDATION']
 const login = cms + '/Logins/Student/Login.aspx';
 
 for (const [name, source] of [['Worker', workerSource], ['Supabase', supabaseSource]]) {
+  test(name + ' fetches CMS and opens LMS with one login, then resumes CMS directly', async () => {
+    const requests = [];
+    const handle = proxy(source, request => {
+      requests.push([request.method || 'GET', request.url]);
+      if (request.url === login) {
+        return request.method === 'POST'
+          ? new Response(null, {status: 302, headers: {Location: '/signed-in', 'Set-Cookie': 'cms=fixture'}})
+          : new Response(viewstate);
+      }
+      if (request.url === cms + '/Sys/Common/GoToLMS.aspx') {
+        assert.equal(request.headers.Cookie, 'cms=fixture');
+        return new Response(null, {status: 302, headers: {Location: lms + '/Student/'}});
+      }
+      if (request.url === lms + '/Student/') {
+        assert.equal(request.headers.Cookie, '');
+        return new Response('LMS', {headers: {'Set-Cookie': 'PHPSESSID=fixture'}});
+      }
+      if (request.url.endsWith('/Profile.aspx')) assert.equal(request.headers.Cookie, 'cms=fixture');
+      return new Response('CMS');
+    });
+    const response = await macro(handle, 'refresh', {datasets: ['profile', 'lms_gateway']});
+    assert.equal(response.status, 200);
+    const cold = await response.json();
+    assert.deepEqual(cold.html, {profile: 'CMS'});
+    assert.deepEqual(cold.session, {cms: {cms: 'fixture'}, lms: {PHPSESSID: 'fixture'}});
+    assert.equal(requests.filter(([method]) => method === 'POST').length, 1);
+
+    requests.length = 0;
+    const warm = await macro(handle, 'refresh', {datasets: ['profile'], session: cold.session, password: undefined});
+    assert.equal(warm.status, 200);
+    assert.deepEqual(requests, [['GET', cms + '/Sys/Student/Profile.aspx']]);
+  });
+
+  test(name + ' reports expired CMS cookies without submitting credentials or fetching login', async () => {
+    const requests = [];
+    const handle = proxy(source, request => {
+      requests.push(request.url);
+      return new Response(null, {status: 302, headers: {Location: login}});
+    });
+    const response = await macro(handle, 'refresh', {datasets: ['attendance'], session: {cms: {cms: 'expired'}, lms: {}}});
+    assert.equal(response.status, 403);
+    assert.deepEqual(await response.json(), {error_code: 'SESSION_LOST'});
+    assert.equal(requests.length, 1);
+  });
+
+  test(name + ' skips IPP community service and keeps CMS pages when LMS requires a survey', async () => {
+    const requests = [];
+    const handle = proxy(source, request => {
+      requests.push(request.url);
+      if (request.url.endsWith('/GoToLMS.aspx')) {
+        return new Response(null, {status: 302, headers: {Location: '/Sys/Student/QualityAssurance/Survey.aspx'}});
+      }
+      return new Response('fixture');
+    });
+    const response = await macro(handle, 'refresh', {
+      institute_id: '5', datasets: ['profile', 'community_service', 'lms_gateway'],
+      session: {cms: {cms: 'valid'}, lms: {}}, password: undefined,
+    });
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.deepEqual(body.html, {profile: 'fixture'});
+    assert.equal(body.survey_required, true);
+    assert.deepEqual(body.session.lms, {});
+    assert.equal(requests.length, 3);
+    assert(!requests.some(url => /CommunityServices|Login\.aspx/.test(url)));
+  });
+
+  test(name + ' scopes resumed LMS cookies to LMS and signals expiry on a CMS redirect', async () => {
+    const requests = [];
+    const handle = proxy(source, request => {
+      requests.push(request.url);
+      return new Response(null, {status: 302, headers: {Location: login}});
+    });
+    const url = new URL('https://proxy.example.test/');
+    url.searchParams.set('url', lms + '/Student/Assignments.php');
+    url.searchParams.set('native_redirects', 'true');
+    url.searchParams.set('lms_only', 'true');
+    const headers = {Cookie: 'PHPSESSID=fixture', [serviceHeader]: serviceKey};
+    assert.equal((await handle(new Request(url, {headers}))).status, 401);
+    assert.deepEqual(requests, [lms + '/Student/Assignments.php']);
+  });
+
   test(name + ' blocks missing and wrong service credentials before contacting the LMS', async () => {
     const handle = proxy(source, () => assert.fail('unauthorized request reached upstream'));
     const target = 'https://proxy.example.test/?url=' + encodeURIComponent(lms + '/file');

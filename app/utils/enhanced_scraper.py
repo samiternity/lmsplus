@@ -3,6 +3,9 @@ import os
 import sys
 import requests
 from app.utils.proxy_transport import macro_endpoints, proxy_request
+from app.utils.scrape_session import (
+    ScrapeRefreshError, clear_scrape_session, fast_scraping_enabled, refresh_university,
+)
 from app.cms_scraper import BahriaCMSScraper
 from app.utils.data_manager import data_manager
 from app.models.account import CMSAccount
@@ -142,6 +145,14 @@ class EnhancedCMSScraper(BahriaCMSScraper):
         target_inst = institute_id
         if not target_inst or (str(target_inst).strip() == '2' and username and not str(username).strip().startswith('02-')):
             target_inst = get_institute_id_for_enrollment(username, fallback=getattr(getattr(self, 'account', None), 'institute_id', None) or getattr(self, 'institute_id', '2'))
+        if self.persist_session and fast_scraping_enabled() and username == self.account.cms_username:
+            try:
+                result = refresh_university(self.account, (action,), institute_id=target_inst)
+                return BeautifulSoup(result["html"][action], 'html.parser')
+            except ScrapeRefreshError as error:
+                if error.code != "UNSUPPORTED":
+                    raise
+
         payload = {
             "action": action,
             "username": username,
@@ -214,7 +225,7 @@ class EnhancedCMSScraper(BahriaCMSScraper):
         """Scrape profile in a single atomic edge execution (Login + Fetch)."""
         return self.scrape_page_atomic("profile", username, password, institute_id)
 
-    def scrape_full_sync_atomic(self, username: str, password: str, institute_id: str = None):
+    def scrape_full_sync_atomic(self, username: str, password: str, institute_id: str = None, *, data_types=None):
         """
         Scrape entire first-run dataset in a single atomic edge macro execution.
         Tier 1: Cloudflare Worker Macro (https://proxy.example.invalid/?macro=true)
@@ -231,6 +242,17 @@ class EnhancedCMSScraper(BahriaCMSScraper):
         target_inst = institute_id
         if not target_inst or (str(target_inst).strip() == '2' and username and not str(username).strip().startswith('02-')):
             target_inst = get_institute_id_for_enrollment(username, fallback=getattr(getattr(self, 'account', None), 'institute_id', None) or getattr(self, 'institute_id', '2'))
+        if self.persist_session and fast_scraping_enabled() and data_types:
+            datasets = tuple("lms_gateway" if name == "assignments" else name for name in data_types)
+            try:
+                result = refresh_university(self.account, datasets, institute_id=target_inst)
+                # Session cookies are persisted separately with their original proxy route.
+                return {"success": True, "html": result["html"], "fast_scrape": True}
+            except ScrapeRefreshError as error:
+                if error.code != "UNSUPPORTED":
+                    return {"refresh_failed": True, "cms_down": error.code == "CMS_DOWN",
+                            "auth_failed": error.code == "BAD_CREDENTIALS"}
+
         payload = {
             "action": "full_sync",
             "username": username,
@@ -355,6 +377,8 @@ class EnhancedCMSScraper(BahriaCMSScraper):
                     if attendance_data and 'courses' in attendance_data and not attendance_data.get('error'):
                         self.save_data(target_username, 'attendance', attendance_data)
                         return attendance_data
+        except ScrapeRefreshError:
+            return None
         except Exception as e:
             logger.warning(f"[{self.account_id}] Atomic attendance scrape failed: {e}")
 
@@ -395,6 +419,8 @@ class EnhancedCMSScraper(BahriaCMSScraper):
                     if timetable_data and timetable_data.get('time_slots') and not timetable_data.get('error'):
                         self.save_data(target_username, 'timetable', timetable_data)
                         return timetable_data
+        except ScrapeRefreshError:
+            return None
         except Exception as e:
             logger.warning(f"[{self.account_id}] Atomic timetable scrape failed: {e}")
 
@@ -449,6 +475,8 @@ class EnhancedCMSScraper(BahriaCMSScraper):
                     if cs_data and not cs_data.get('error'):
                         self.save_data(target_username, 'community_service', cs_data)
                         return cs_data
+        except ScrapeRefreshError:
+            return None
         except Exception as e:
             logger.warning(f"[{self.account_id}] Atomic community service scrape failed: {e}")
 
@@ -489,6 +517,8 @@ class EnhancedCMSScraper(BahriaCMSScraper):
                     if gpa_data and not gpa_data.get('error'):
                         self.save_data(target_username, 'gpa', gpa_data)
                         return gpa_data
+        except ScrapeRefreshError:
+            return None
         except Exception as e:
             logger.warning(f"[{self.account_id}] Atomic GPA data scrape failed: {e}")
 
@@ -660,6 +690,8 @@ class EnhancedCMSScraper(BahriaCMSScraper):
                     if profile_data:
                         self.save_data(target_username, 'profile', profile_data)
                         return profile_data
+        except ScrapeRefreshError:
+            return None
         except Exception as e:
             import logging
             logging.getLogger(__name__).warning(f"[{self.account_id}] Atomic profile scrape failed: {e}")
@@ -1687,13 +1719,14 @@ class MultiAccountScraperManager:
                     atomic_bundle = scraper.scrape_full_sync_atomic(
                         account.cms_username,
                         account.cms_password,
-                        inst_id
+                        inst_id,
+                        **({"data_types": data_types} if fast_scraping_enabled() else {}),
                     )
 
                     if atomic_bundle and atomic_bundle.get('cms_down'):
                         print(f"[{account_id}] Atomic sync reported CMS downtime.")
                         failed_steps.append('auth')
-                        if 'profile' in data_types:
+                        if 'profile' in data_types and not atomic_bundle.get('refresh_failed'):
                             save_fallback_profile()
                         self._update_sync_status(
                             account_id,
@@ -1708,7 +1741,7 @@ class MultiAccountScraperManager:
                     if atomic_bundle and atomic_bundle.get('auth_failed'):
                         print(f"[{account_id}] Atomic sync reported authentication failure.")
                         failed_steps.append('auth')
-                        if 'profile' in data_types:
+                        if 'profile' in data_types and not atomic_bundle.get('refresh_failed'):
                             save_fallback_profile()
                         self._update_sync_status(
                             account_id,
@@ -1718,10 +1751,24 @@ class MultiAccountScraperManager:
                         )
                         return
 
-                    if atomic_bundle and atomic_bundle.get('success') and atomic_bundle.get('html'):
-                        atomic_success = self.ingest_atomic_bundle(account, atomic_bundle, data_types, step_delay=0.65, app_obj=app_obj)
+                    if atomic_bundle and atomic_bundle.get('refresh_failed'):
+                        self._update_sync_status(
+                            account_id, is_syncing=False, failed_steps=list(data_types),
+                            status_message='University refresh failed',
+                            sub_message='Fresh data could not be fetched. Please try again.',
+                        )
+                        return
+
+                    if atomic_bundle and atomic_bundle.get('success') and (
+                        atomic_bundle.get('html') or atomic_bundle.get('fast_scrape')
+                    ):
+                        delay = 0 if atomic_bundle.get('fast_scrape') else 0.65
+                        atomic_success = self.ingest_atomic_bundle(
+                            account, atomic_bundle, data_types, step_delay=delay, app_obj=app_obj,
+                        )
                         if atomic_success:
                             print(f"[{account_id}] Atomic edge initial sync successfully parsed and stored for {account.cms_username}!")
+                        if atomic_success or atomic_bundle.get('fast_scrape'):
                             return
 
                 if not atomic_success and 'auth' not in failed_steps:
@@ -1934,6 +1981,17 @@ class MultiAccountScraperManager:
         """Clean up scraper for an account"""
         if account_id in self.active_scrapers:
             del self.active_scrapers[account_id]
+        if fast_scraping_enabled():
+            from app.services.lms_scraper_service import LMSScraperService
+
+            with LMSScraperService._session_cache_lock:
+                LMSScraperService._session_cache.pop(account_id, None)
+            try:
+                clear_scrape_session(account_id)
+            except Exception:
+                # Stored sessions also carry a fingerprint of the verified credentials.
+                import logging
+                logging.getLogger(__name__).warning("Could not clear the university scrape session")
 
 # Global scraper manager
 scraper_manager = MultiAccountScraperManager()

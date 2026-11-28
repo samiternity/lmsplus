@@ -10,6 +10,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from app.services.lms_cache_service import get_cache_service, LMSCacheService
+from app.services.lms_scraper_service import CMSSurveyRequiredError
 from app.utils.assignment_identity import validate_courses, normalize_label, assignment_snapshot_payload, log_identity_conflicts
 from app.utils.lms_logger import log_info, log_warning, log_debug, log_error, log_performance
 from app.utils.assignment_categorization import (
@@ -303,6 +304,8 @@ class LMSDashboardService:
             # Get latest semester
             try:
                 options = self.lms_service.get_assignments_options(account_id, force_refresh=True)
+            except CMSSurveyRequiredError:
+                raise
             except Exception as e:
                 log_error(f"Failed to get assignment options: {e}",
                          error_code="GET_OPTIONS_ERROR",
@@ -522,7 +525,9 @@ class LMSDashboardService:
                     account_id=account_id, pending=len(pending), missed=len(missed))
             
             return result
-            
+
+        except CMSSurveyRequiredError:
+            raise
         except Exception as e:
             duration = (datetime.now() - start_time).total_seconds()
             log_error(f"Error fetching assignments for {account_id}: {e}",

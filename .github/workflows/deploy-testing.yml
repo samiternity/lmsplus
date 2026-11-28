@@ -8,7 +8,7 @@ on:
 jobs:
   deploy-testing:
     name: Deploy to Testing Environment
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/testing-scrape-speed')
     runs-on: ubuntu-latest
     environment: testing
     permissions:
@@ -102,8 +102,9 @@ jobs:
             --add-volume-mount=volume=mcp-ram,mount-path=/mcp-ram
           env_vars: |
             APP_ENV=testing
+            LMS_FAST_SCRAPE=${{ github.ref == 'refs/heads/codex/testing-scrape-speed' && 'true' || 'false' }}
             TESTING_LOGIN_ALLOWLIST=${{ env.TESTING_LOGIN_ALLOWLIST }}
-            LMS_TEST_PROXY_PROVIDER=${{ vars.TESTING_LMS_TEST_PROXY_PROVIDER }}
+            LMS_TEST_PROXY_PROVIDER=${{ github.ref == 'refs/heads/codex/testing-scrape-speed' && 'WORKER' || vars.TESTING_LMS_TEST_PROXY_PROVIDER }}
             LMS_WORKER_ORIGIN=${{ vars.TESTING_LMS_WORKER_ORIGIN }}
             LMS_WORKER_PROXY_KEY=${{ secrets.TESTING_LMS_WORKER_PROXY_KEY }}
             LMS_SUPABASE_ORIGIN=${{ vars.TESTING_LMS_SUPABASE_ORIGIN }}

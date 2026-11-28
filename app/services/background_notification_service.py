@@ -132,6 +132,7 @@ def _check_attendance(user, account) -> tuple[int, object]:
     above already confirms the session is live.
     """
     from app.utils.enhanced_scraper import EnhancedCMSScraper
+    from app.utils.scrape_session import ScrapeRefreshError, fast_scraping_enabled
     from app.utils.data_manager import data_manager
     from app.services.attendance_change_tracker import AttendanceChangeTracker
     from app.services.notification_service import record_scheduled_notification_error
@@ -152,6 +153,8 @@ def _check_attendance(user, account) -> tuple[int, object]:
 
     if now_pk.weekday() >= 5:
         logger.info(f"[{account.account_id}] Skipping attendance — Weekend blackout active")
+        if fast_scraping_enabled():
+            return 0, None
         try:
             scraper.login(account.cms_username, account.cms_password)
         except Exception:
@@ -170,6 +173,8 @@ def _check_attendance(user, account) -> tuple[int, object]:
             account.cms_password,
             target_inst
         )
+    except ScrapeRefreshError:
+        raise
     except Exception as e:
         logger.warning(f"[{account.account_id}] Atomic attendance scrape exception: {e}")
 

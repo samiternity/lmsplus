@@ -11,6 +11,7 @@ from urllib.parse import urljoin, urlparse, unquote, urlencode, quote
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from app.utils.proxy_transport import macro_endpoints, proxy_request
+from app.utils.scrape_session import ScrapeRefreshError, fast_scraping_enabled, refresh_university
 from app.models.lms_models import LMSAssignment, LMSLectureNote, LMSQuiz
 from app.services.lms_auth_service import LMSAuthService
 from app.utils.lms_error_handler import handle_lms_error, create_error_context
@@ -144,6 +145,8 @@ class LMSScraperService:
             # If the original url didn't already have native_redirects, append it to the CF query string
             if "&native_redirects=true" not in proxy_url:
                 proxy_url += "&native_redirects=true"
+        if getattr(session, "university_session_generation", None):
+            proxy_url += "&lms_only=true"
                 
         return proxy_url
 
@@ -172,7 +175,7 @@ class LMSScraperService:
         with self._session_cache_lock:
             self._session_cache.pop(account_id, None)
 
-    def _create_authenticated_session(self, account_id: str, retry_count: int = 0) -> requests.Session:
+    def _create_authenticated_session(self, account_id: str, retry_count: int = 0, *, rejected_lms=None) -> requests.Session:
         """
         Create an authenticated session for the given account.
         Performs CMS login and gateway access to establish LMS session.
@@ -195,7 +198,8 @@ class LMSScraperService:
                     account_id=account_id, operation="create_session", retry_count=retry_count)
             
             # Check if we have a valid cached session first
-            cached_session = self._try_cached_session(account_id)
+            fast_scraping = fast_scraping_enabled()
+            cached_session = None if fast_scraping else self._try_cached_session(account_id)
             if cached_session:
                 log_info(f"Using cached session for account {account_id}",
                         account_id=account_id, operation="create_session")
@@ -242,6 +246,31 @@ class LMSScraperService:
                 log_error(f"CMS credentials not available for account {account_id}",
                          account_id=account_id, operation="create_session", error_type="no_credentials")
                 raise LMSNetworkError("CMS credentials not available")
+
+            if fast_scraping and cms_account.account_id == account_id:
+                from app.routes.auth import get_institute_id_for_enrollment
+
+                institute = get_institute_id_for_enrollment(cms_username, fallback=cms_account.institute_id)
+                try:
+                    refreshed = refresh_university(
+                        cms_account, ("lms_gateway",), institute_id=institute, rejected_lms=rejected_lms,
+                    )
+                except ScrapeRefreshError as error:
+                    if error.code == "SURVEY_REQUIRED":
+                        raise CMSSurveyRequiredError("Mandatory CMS surveys must be completed before LMS can be accessed") from error
+                    if error.code != "UNSUPPORTED":
+                        raise LMSNetworkError(str(error)) from error
+                else:
+                    if refreshed.get("survey_required"):
+                        raise CMSSurveyRequiredError("Mandatory CMS surveys must be completed before LMS can be accessed")
+                    session = requests.Session()
+                    session.account_id = account_id
+                    session.worker_url = refreshed["endpoint"].removesuffix("?macro=true") + "?url="
+                    session.university_session_generation = refreshed["generation"]
+                    session.headers.update(self.request_config["headers"])
+                    session.cookies.update(refreshed["session"]["lms"])
+                    self._store_session_cookies(account_id, session)
+                    return session
             
             # Step 1: Try Fast Atomic Edge Transition (1-shot Login + GoToLMS)
             # This completely eliminates the IP mismatch session drop between CMS Login and GoToLMS
@@ -400,7 +429,7 @@ class LMSScraperService:
                            account_id=account_id, operation="create_session", retry_count=retry_count, exc_info=True)
                 import time
                 time.sleep(delay)
-                return self._create_authenticated_session(account_id, retry_count + 1)
+                return self._create_authenticated_session(account_id, retry_count + 1, rejected_lms=rejected_lms)
             else:
                 log_error(f"Failed to create authenticated session for account {account_id} after {max_retries} attempts: {e}",
                          account_id=account_id, operation="create_session", error_type="system_error", exc_info=True)
@@ -1132,7 +1161,8 @@ class LMSScraperService:
                 self._process_cf_proxy_headers(session, response, account_id=account_id)
                 
                 # Check for WAF Blocks (Cloudflare or University firewall)
-                if response.status_code in [403, 503]:
+                generation = getattr(session, "university_session_generation", None)
+                if not generation and response.status_code in [403, 503]:
                     if account_id and getattr(session, 'worker_url', None):
                         log_warning(f"WAF Block detected! Status {response.status_code} using worker {session.worker_url}", account_id=account_id)
                         from app.utils.proxy_manager import get_proxy_manager
@@ -1166,10 +1196,12 @@ class LMSScraperService:
                         url = target
                 
                 # Check for successful response
-                response.raise_for_status()
+                expired = generation and response.status_code == 401
+                if not expired:
+                    response.raise_for_status()
                 
                 # Check if we were redirected to login (session expired)
-                if self._requires_cms_authentication(response):
+                if expired or self._requires_cms_authentication(response):
                     log_warning(f"Session expired during request to {url}",
                                account_id=account_id, operation="make_request", attempt=attempt + 1)
                     
@@ -1180,16 +1212,20 @@ class LMSScraperService:
                         
                         try:
                             # Clear expired session
-                            self.auth_service.logout(account_id)
-                            self.invalidate_session_cache(account_id)
-                            
-                            # Create new authenticated session
-                            new_session = self._create_authenticated_session(account_id)
+                            if generation:
+                                new_session = self._create_authenticated_session(account_id, rejected_lms=generation)
+                            else:
+                                self.auth_service.logout(account_id)
+                                self.invalidate_session_cache(account_id)
+                                new_session = self._create_authenticated_session(account_id)
                             
                             # Copy new cookies to current session
                             session.cookies.clear()
-                            for cookie in new_session.cookies:
-                                session.cookies.set(cookie.name, cookie.value)
+                            session.cookies.update(new_session.cookies)
+                            session.worker_url = new_session.worker_url
+                            session.university_session_generation = getattr(
+                                new_session, "university_session_generation", None,
+                            )
                             
                             log_info(f"Re-authentication successful for account {account_id}",
                                     account_id=account_id, operation="make_request")

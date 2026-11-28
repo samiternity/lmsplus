@@ -390,7 +390,8 @@ class DataManager:
             fs = get_firestore_service()
             if fs.is_available():
                 data_types = ['attendance', 'timetable', 'gpa', 'community_service',
-                              'profile', 'lms', 'assignments', 'lecture_notes', 'cms_session', 'lms_session']
+                              'profile', 'lms', 'assignments', 'lecture_notes', 'cms_session', 'lms_session',
+                              'scrape_session']
                 for dt in data_types:
                     try:
                         fs.delete_document('account_data', f'{account_id}_{dt}')

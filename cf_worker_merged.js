@@ -197,13 +197,14 @@ async function fetchUpstream(input, init, lmsOnly = false) {
   return new Response(response.body, {status: response.status, statusText: response.statusText, headers});
 }
 
-async function getViewState(forceFresh = false) {
+async function getViewState(forceFresh = false, signal) {
   const now = Date.now();
   if (!forceFresh && cachedViewState && (now - cachedViewState.timestamp < VIEWSTATE_TTL_MS)) {
     return cachedViewState;
   }
 
   const options = {
+    signal,
     headers: {
       "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
       "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
@@ -273,12 +274,17 @@ function buildCookieHeader(cookieMap) {
 // ── MACRO HANDLER ─────────────────────────────────────────────────────────
 async function handleMacroRequest(payload) {
   const action = payload.action;
+
+  const isRefresh = action === "refresh";
+  const refreshSignal = isRefresh ? AbortSignal.timeout(
+    Math.max(1000, Math.min(18000, Number(payload.timeout_ms) || 18000))
+  ) : undefined;
   const username = payload.username;
   const password = payload.password;
   const instituteId = String(payload.institute_id || (username && String(username).trim().startsWith("05-") ? "5" : "2"));
   const isIpp = instituteId === "5" || (username && String(username).trim().startsWith("05-"));
 
-  if (!action || !username || !password) {
+  if (!action || !username || (!password && !(isRefresh && payload.session))) {
     return new Response(JSON.stringify({ error: "Missing action, username, or password" }), {
       status: 400,
       headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" }
@@ -330,6 +336,7 @@ async function handleMacroRequest(payload) {
       method: "POST",
       headers: loginHeaders,
       body: params.toString(),
+      signal: refreshSignal,
       redirect: "manual"
     });
 
@@ -346,11 +353,15 @@ async function handleMacroRequest(payload) {
       if (nextUrl.toLowerCase().includes("logoff.aspx")) {
         hitLogoff = true;
       }
+      if (isRefresh && new URL(nextUrl).origin !== CMS_ORIGIN) {
+        throw new UpstreamDestinationError(502);
+      }
       const prevUrl = curUrl;
       curUrl = nextUrl;
 
       loginRes = await fetchUpstream(curUrl, {
         method: "GET",
+        signal: refreshSignal,
         headers: {
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
           "Referer": prevUrl,
@@ -363,7 +374,7 @@ async function handleMacroRequest(payload) {
     }
 
     const isLogin = curUrl.toLowerCase().includes("login.aspx");
-    if (!isLogin && loginRes.status === 200) {
+    if (!isLogin && loginRes.status === 200 && (!isRefresh || !hitLogoff)) {
       return { success: true, finalUrl: curUrl };
     }
 
@@ -398,6 +409,124 @@ async function handleMacroRequest(payload) {
       errorText: errorText,
       finalUrl: curUrl
     };
+  }
+
+
+  if (isRefresh) {
+    const pages = new Map([
+      ["profile", "/Sys/Student/Profile.aspx"],
+      ["timetable", "/Sys/Student/CourseRegistration/TimeTable.aspx"],
+      ["attendance", "/Sys/Student/ClassAttendance/StudentWiseAttendance.aspx"],
+      ["community_service", "/Sys/Student/Exams/CommunityServices.aspx"],
+      ["gpa", "/Sys/Student/Exams/ExamResult.aspx"]
+    ]);
+    const datasets = payload.datasets;
+    const result = (body, status = 200) => new Response(JSON.stringify(body), {
+      status, headers: {"Content-Type": "application/json", "Cache-Control": "no-store"}
+    });
+    if (!Array.isArray(datasets) || !datasets.length || datasets.length > pages.size + 1 ||
+        datasets.some(name => !pages.has(name) && name !== "lms_gateway")) {
+      return result({error_code: "INVALID_DATASETS"}, 400);
+    }
+
+    function restoreCookies(values, jar) {
+      if (!values || typeof values !== "object" || Array.isArray(values) ||
+          Object.keys(values).length > 64) return false;
+      for (const [name, value] of Object.entries(values)) {
+        if (!/^[!#$%&'*+.^_|~0-9A-Za-z-]+$/.test(name) || typeof value !== "string" ||
+            value.length > 4096 || /[\s;,\x00-\x1f\x7f]/.test(value)) return false;
+        jar.set(name, value);
+      }
+      return true;
+    }
+
+    const lmsCookies = new Map();
+    let referer = CMS_ORIGIN + "/Sys/Student/Dashboard.aspx";
+    if (payload.session) {
+      if (!restoreCookies(payload.session.cms, cookieMap) || !cookieMap.size ||
+          !restoreCookies(payload.session.lms, lmsCookies)) {
+        return result({error_code: "SESSION_LOST"}, 403);
+      }
+    } else {
+      const login = await attemptLogin(await getViewState(true, refreshSignal));
+      if (!login.success) {
+        return result({error_code: login.isRealBadPassword ? "REAL_BAD_PASSWORD" : "SESSION_LOST"},
+                      login.isRealBadPassword ? 401 : 502);
+      }
+      referer = login.finalUrl;
+    }
+    if (payload.reopen_lms === true) lmsCookies.clear();
+
+    function updateRefreshCookies(response, jar) {
+      for (const cookie of getCookiesFromHeaders(response.headers)) {
+        const [pair, ...attributes] = cookie.split(";");
+        const separator = pair.indexOf("=");
+        if (separator < 1) continue;
+        const name = pair.slice(0, separator).trim();
+        const value = pair.slice(separator + 1).trim();
+        const deleted = attributes.some(attribute => /^\s*max-age\s*=\s*(0|-\d+)\s*$/i.test(attribute)
+          || (/^\s*expires=/i.test(attribute) && Date.parse(attribute.split("=")[1]) <= Date.now()));
+        if (deleted || !value) jar.delete(name);
+        else jar.set(name, value);
+      }
+    }
+
+    async function fetchRefreshPage(path, gateway = false) {
+      let url = new URL(path, CMS_ORIGIN);
+      for (let hop = 0; hop < 10; hop++) {
+        if (/\/(login|logoff)\.(aspx|php)$/i.test(url.pathname)) return {expired: true};
+        if (!gateway && url.origin !== CMS_ORIGIN) return {failed: true};
+        const jar = url.origin === CMS_ORIGIN ? cookieMap : lmsCookies;
+        const response = await fetchUpstream(url.href, {
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Cookie": buildCookieHeader(jar), "Referer": referer
+          },
+          signal: refreshSignal
+        });
+        updateRefreshCookies(response, jar);
+        const location = response.headers.get("Location");
+        if (response.status >= 300 && response.status < 400 && location) {
+          await response.body?.cancel();
+          referer = url.href;
+          url = checkUpstreamUrl(location, false, url);
+          continue;
+        }
+        const html = await response.text();
+        if (/\btbEnrollment\b/i.test(html) || response.status === 401) return {expired: true};
+        if (response.status !== 200 || !html ||
+            /Server Error in '\/' Application|<title>Runtime Error<\/title>/i.test(html)) return {failed: true};
+        referer = url.href;
+        return {url, html};
+      }
+      return {failed: true};
+    }
+
+    const html = {};
+    for (const [name, path] of pages) {
+      if (!datasets.includes(name) || (isIpp && name === "community_service")) continue;
+      const page = await fetchRefreshPage(path);
+      if (page.expired) return result({error_code: "SESSION_LOST"}, 403);
+      if (page.failed) return result({error_code: "UPSTREAM_PAGE"}, 502);
+      if (/qualityassurance|survey/i.test(page.url.pathname)) return result({error_code: "SURVEY_REQUIRED"}, 409);
+      html[name] = page.html;
+    }
+    let surveyRequired = false;
+    if (datasets.includes("lms_gateway") && !lmsCookies.size) {
+      const page = await fetchRefreshPage("/Sys/Common/GoToLMS.aspx", true);
+      if (page.expired) return result({error_code: "SESSION_LOST"}, 403);
+      if (page.failed) return result({error_code: "UPSTREAM_GATEWAY"}, 502);
+      surveyRequired = /qualityassurance|survey/i.test(page.url.pathname) ||
+        /QualityAssuranceSurveys|Surveys \(Pending\)|Complete\/evaluate the surveys first/i.test(page.html);
+      if (surveyRequired) lmsCookies.clear();
+      else if (page.url.origin !== LMS_ORIGIN || !lmsCookies.size) {
+        return result({error_code: "UPSTREAM_GATEWAY"}, 502);
+      }
+    }
+    return result({
+      success: true, html, survey_required: surveyRequired,
+      session: {cms: Object.fromEntries(cookieMap), lms: Object.fromEntries(lmsCookies)}
+    });
   }
 
   // 1. Get ViewState & perform login (always force fresh for login)
@@ -1142,7 +1271,7 @@ async function handleMacroRequest(payload) {
 }
 
 // ── NATIVE REDIRECT PROXY ─────────────────────────────────────────────────
-async function nativeRedirectProxy(request, initialTargetUrlStr) {
+async function nativeRedirectProxy(request, initialTargetUrlStr, lmsOnly = false) {
   let currentUrl = initialTargetUrlStr;
   let redirectCount = 0;
   const MAX_REDIRECTS = 10;
@@ -1194,6 +1323,10 @@ async function nativeRedirectProxy(request, initialTargetUrlStr) {
       const location = response.headers.get("Location");
       if (!location) {
         return buildFinalResponse(response, allSetCookies, currentUrl);
+      }
+      if (lmsOnly && new URL(location, currentUrl).origin !== LMS_ORIGIN) {
+        await response.body?.cancel();
+        return new Response("LMS session expired.", {status: 401});
       }
       const nextUrl = new URL(location, currentUrl).toString();
       currentUrl = nextUrl;
@@ -1914,7 +2047,8 @@ export default {
     const useNativeRedirects = url.searchParams.get('native_redirects') === 'true';
 
     try {
-      const checkedTarget = checkUpstreamUrl(targetUrl).href;
+      const lmsOnly = url.searchParams.get("lms_only") === "true";
+      const checkedTarget = checkUpstreamUrl(targetUrl, lmsOnly).href;
       if (!useNativeRedirects) {
         const newReq = new Request(checkedTarget, new Request(request, { redirect: 'manual' }));
         const response = await fetchUpstream(newReq);
@@ -1923,7 +2057,7 @@ export default {
         newRes.headers.set("Access-Control-Allow-Origin", "*");
         return newRes;
       } else {
-        return await nativeRedirectProxy(request, checkedTarget);
+        return await nativeRedirectProxy(request, checkedTarget, lmsOnly);
       }
     } catch (err) {
       return err instanceof UpstreamDestinationError
