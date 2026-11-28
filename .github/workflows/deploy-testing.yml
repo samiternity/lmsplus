@@ -87,6 +87,29 @@ jobs:
             exit 1
           fi
 
+      - name: Verify the testing proxy accepts the refresh action
+        if: github.ref == 'refs/heads/codex/testing-scrape-speed'
+        env:
+          TESTING_PROXY_KEY: ${{ secrets.TESTING_LMS_WORKER_PROXY_KEY }}
+        run: |
+          python3 - <<'PYTHON'
+          import http.client
+          import json
+          import os
+
+          conn = http.client.HTTPSConnection('unitrack-app-testing.iamsamihome.workers.dev', timeout=10)
+          conn.request('POST', '/?macro=true', json.dumps({
+              'action': 'refresh', 'username': 'synthetic', 'session': {}, 'datasets': [],
+          }), headers={
+              'Content-Type': 'application/json',
+              'X-LMS-Proxy-Key': os.environ['TESTING_PROXY_KEY'],
+          })
+          response = conn.getresponse()
+          if response.status != 400 or json.loads(response.read()).get('error_code') != 'INVALID_DATASETS':
+              raise SystemExit('The testing Worker did not recognize the refresh action.')
+          print('The testing Worker recognized the refresh action without contacting CMS.')
+          PYTHON
+
       - name: Build and Deploy to Cloud Run
         uses: google-github-actions/deploy-cloudrun@v2
         with:
@@ -148,6 +171,31 @@ jobs:
 
       - name: Route traffic to the deployed revision
         run: gcloud run services update-traffic university-portal-test --project unitrack-testing --region us-central1 --to-latest
+
+      - name: Verify the testing scrape revision
+        if: github.ref == 'refs/heads/codex/testing-scrape-speed'
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          import subprocess
+
+          service = json.loads(subprocess.check_output([
+              'gcloud', 'run', 'services', 'describe', 'university-portal-test',
+              '--project=unitrack-testing', '--region=us-central1', '--format=json',
+          ]))
+          status = service['status']
+          revision = status['latestReadyRevisionName']
+          traffic = sum(entry.get('percent', 0) for entry in status['traffic']
+                        if entry.get('revisionName') == revision)
+          env = {item['name']: item.get('value')
+                 for item in service['spec']['template']['spec']['containers'][0]['env']}
+          expected = {'APP_ENV': 'testing', 'LMS_FAST_SCRAPE': 'true', 'LMS_TEST_PROXY_PROVIDER': 'WORKER'}
+          if traffic != 100 or status['latestCreatedRevisionName'] != revision:
+              raise SystemExit('The new testing revision is not ready and serving all testing traffic.')
+          if any(env.get(name) != value for name, value in expected.items()):
+              raise SystemExit('The testing scrape settings are not active.')
+          print(f'Verified {revision} serves 100% of testing traffic with session reuse enabled.')
+          PYTHON
 
       - name: Deploy Firebase Hosting
         uses: FirebaseExtended/action-hosting-deploy@v0
