@@ -140,6 +140,10 @@
                 <span class="step-dot"></span>
                 <span class="step-label">Finalizing records & GPA</span>
             </div>
+            <div class="unified-step" id="step-assignments">
+                <span class="step-dot"></span>
+                <span class="step-label">Loading LMS assignments</span>
+            </div>
         </div>
 
         <p id="loadingAttemptText" class="unified-loading-attempt">
@@ -1088,7 +1092,8 @@
 
         let refreshPollTimer = null;
         let refreshPollCount = 0;
-        const STEPS = ['auth', 'profile', 'timetable', 'attendance', 'gpa'];
+        let refreshFinished = false;
+        const STEPS = ['auth', 'profile', 'timetable', 'attendance', 'gpa', 'assignments'];
 
         function updateStep(step, state) {
             const el = document.getElementById(`step-${step}`);
@@ -1100,11 +1105,43 @@
         }
 
         window.dismissRefreshOverlay = function() {
+            if (refreshFinished) {
+                window.location.reload();
+                return;
+            }
             if (overlay) {
                 overlay.style.opacity = '0';
                 setTimeout(() => { overlay.style.display = 'none'; }, 300);
             }
         };
+
+        function finishLiveRefresh(errorMessage) {
+            clearInterval(refreshPollTimer);
+            refreshPollTimer = null;
+            refreshFinished = true;
+            if (refreshIcon) refreshIcon.classList.remove('fa-spin');
+            if (refreshBtn) {
+                refreshBtn.style.pointerEvents = 'auto';
+                refreshBtn.style.opacity = '1';
+            }
+            if (overlaySpinner) {
+                overlaySpinner.className = errorMessage ? 'fas fa-exclamation-circle' : 'fas fa-check';
+                overlaySpinner.style.color = errorMessage ? 'var(--warning-color)' : 'var(--success-color)';
+            }
+            if (overlayStatus) overlayStatus.textContent = errorMessage || 'All records refreshed successfully!';
+
+            if (errorMessage) {
+                if (overlayDismiss) {
+                    overlayDismiss.textContent = 'Back to dashboard';
+                    overlayDismiss.style.display = 'inline-block';
+                }
+                return;
+            }
+            setTimeout(() => {
+                if (overlay) overlay.style.opacity = '0';
+                setTimeout(() => window.location.reload(), 350);
+            }, 900);
+        }
 
         function pollRefreshStatus() {
             refreshPollCount++;
@@ -1134,8 +1171,8 @@
 
                     STEPS.forEach(s => {
                         if (s === 'attendance') {
-                            if (isAttendanceDone) updateStep(s, 'done');
-                            else if (isAttendanceFailed) updateStep(s, 'warning');
+                            if (isAttendanceFailed) updateStep(s, 'warning');
+                            else if (isAttendanceDone) updateStep(s, 'done');
                             else if (isAttendanceActive) updateStep(s, 'active');
                             else updateStep(s, 'waiting');
                         } else {
@@ -1147,36 +1184,27 @@
                     });
 
                     if (!data.is_syncing) {
-                        clearInterval(refreshPollTimer);
-                        refreshPollTimer = null;
-                        if (refreshIcon) refreshIcon.classList.remove('fa-spin');
-                        if (refreshBtn) {
-                            refreshBtn.style.pointerEvents = 'auto';
-                            refreshBtn.style.opacity = '1';
+                        if (!failed.length && current === 'completed') {
+                            finishLiveRefresh();
+                        } else if (failed.length === 1 && failed[0] === 'assignments') {
+                            finishLiveRefresh('Assignments could not be refreshed. Other records are available.');
+                        } else {
+                            finishLiveRefresh('Refresh incomplete. Some records may still be out of date.');
                         }
-
-                        if (overlaySpinner) {
-                            overlaySpinner.className = 'fas fa-check';
-                            overlaySpinner.style.color = 'var(--success-color)';
-                        }
-                        if (overlayStatus) overlayStatus.textContent = 'All records refreshed successfully!';
-                        if (overlayBar) overlayBar.style.width = '100%';
-                        STEPS.forEach(s => updateStep(s, 'done'));
-
-                        // Graceful melt away blur, then refresh
-                        setTimeout(() => {
-                            if (overlay) overlay.style.opacity = '0';
-                            setTimeout(() => {
-                                window.location.reload();
-                            }, 350);
-                        }, 900);
                     }
                 })
                 .catch(err => console.warn('Refresh status error:', err));
         }
 
-        function startLiveRefresh() {
+        function startRefreshPolling() {
+            if (refreshPollTimer) clearInterval(refreshPollTimer);
+            refreshPollTimer = setInterval(pollRefreshStatus, 1000);
+            pollRefreshStatus();
+        }
+
+        function startLiveRefresh(poll = true) {
             refreshPollCount = 0;
+            refreshFinished = false;
             if (overlay) {
                 overlay.style.display = 'flex';
                 overlay.style.opacity = '1';
@@ -1188,6 +1216,10 @@
             if (overlayBar) overlayBar.style.width = '10%';
             if (overlayStatus) overlayStatus.textContent = 'Connecting to CMS...';
             STEPS.forEach(s => updateStep(s, s === 'auth' ? 'active' : 'waiting'));
+            if (overlayDismiss) {
+                overlayDismiss.textContent = 'Continue in background';
+                overlayDismiss.style.display = 'none';
+            }
 
             if (refreshIcon) refreshIcon.classList.add('fa-spin');
             if (refreshBtn) {
@@ -1195,28 +1227,23 @@
                 refreshBtn.style.opacity = '0.6';
             }
 
-            if (refreshPollTimer) clearInterval(refreshPollTimer);
-            pollRefreshStatus();
-            refreshPollTimer = setInterval(pollRefreshStatus, 1000);
+            if (poll) startRefreshPolling();
         }
 
         if (refreshBtn) {
             refreshBtn.addEventListener('click', function(e) {
                 e.preventDefault();
-                startLiveRefresh();
+                startLiveRefresh(false);
                 fetch('/refresh-all-data?format=json')
                     .then(res => res.json())
                     .then(data => {
-                        if (data && data.error) {
-                            if (overlayStatus) overlayStatus.textContent = data.error;
-                            if (refreshIcon) refreshIcon.classList.remove('fa-spin');
-                            if (refreshBtn) {
-                                refreshBtn.style.pointerEvents = 'auto';
-                                refreshBtn.style.opacity = '1';
-                            }
+                        if (data?.success) {
+                            startRefreshPolling();
+                        } else {
+                            finishLiveRefresh(data?.error || 'Could not start the refresh. Please try again.');
                         }
                     })
-                    .catch(() => {});
+                    .catch(() => finishLiveRefresh('Could not start the refresh. Please try again.'));
             });
         }
 

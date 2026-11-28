@@ -102,6 +102,55 @@ for (const [name, source] of [['Worker', workerSource], ['Supabase', supabaseSou
     assert.equal(requests.length, 1);
   });
 
+  test(name + ' retries a dropped fresh session once with a new login form', async () => {
+    let forms = 0;
+    let logins = 0;
+    const handle = proxy(source, request => {
+      if (request.url === login) {
+        if (request.method === 'POST') {
+          logins++;
+          assert.match(request.body, new RegExp('__VIEWSTATE=form' + logins));
+          return new Response(null, {
+            status: 302,
+            headers: {Location: '/signed-in', 'Set-Cookie': 'cms=session' + logins},
+          });
+        }
+        return new Response(viewstate.replaceAll('fixture', 'form' + ++forms));
+      }
+      if (request.url.endsWith('/StudentWiseAttendance.aspx')) {
+        assert.equal(request.headers.Cookie, 'cms=session' + logins);
+        if (logins === 1) return new Response(null, {status: 302, headers: {Location: login}});
+        return new Response('fresh attendance');
+      }
+      return new Response('signed in');
+    });
+    const response = await macro(handle, 'refresh', {datasets: ['attendance']});
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.deepEqual(body.html, {attendance: 'fresh attendance'});
+    assert.deepEqual(body.session.cms, {cms: 'session2'});
+    assert.equal(logins, 2);
+    assert.equal(forms, 2);
+  });
+
+  test(name + ' stops after two session drops and never retries a verified bad password', async () => {
+    for (const invalidPassword of [false, true]) {
+      let logins = 0;
+      const handle = proxy(source, request => {
+        assert.equal(request.url, login);
+        if (request.method !== 'POST') return new Response(viewstate);
+        logins++;
+        return new Response(invalidPassword
+          ? '<span id="ctl00_BodyPH_lblMsg">Invalid password</span>'
+          : '<input id="tbEnrollment">');
+      });
+      const response = await macro(handle, 'refresh', {datasets: ['profile']});
+      assert.equal(response.status, invalidPassword ? 401 : 502);
+      assert.equal((await response.json()).error_code, invalidPassword ? 'REAL_BAD_PASSWORD' : 'SESSION_LOST');
+      assert.equal(logins, invalidPassword ? 1 : 2);
+    }
+  });
+
   test(name + ' skips IPP community service and keeps CMS pages when LMS requires a survey', async () => {
     const requests = [];
     const handle = proxy(source, request => {

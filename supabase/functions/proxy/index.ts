@@ -349,20 +349,6 @@ async function handleMacroRequest(payload: any): Promise<Response> {
 
     const lmsCookies = new Map();
     let referer = CMS_ORIGIN + "/Sys/Student/Dashboard.aspx";
-    if (payload.session) {
-      if (!restoreCookies(payload.session.cms, cookieMap) || !cookieMap.size ||
-          !restoreCookies(payload.session.lms, lmsCookies)) {
-        return result({error_code: "SESSION_LOST"}, 403);
-      }
-    } else {
-      const login = await attemptLogin(await getViewState(true, refreshSignal));
-      if (!login.success) {
-        return result({error_code: login.isRealBadPassword ? "REAL_BAD_PASSWORD" : "SESSION_LOST"},
-                      login.isRealBadPassword ? 401 : 502);
-      }
-      referer = login.finalUrl;
-    }
-    if (payload.reopen_lms === true) lmsCookies.clear();
 
     function updateRefreshCookies(response, jar) {
       for (const cookie of getCookiesFromHeaders(response.headers)) {
@@ -409,31 +395,57 @@ async function handleMacroRequest(payload: any): Promise<Response> {
       return {failed: true};
     }
 
-    const html = {};
-    for (const [name, path] of pages) {
-      if (!datasets.includes(name) || (isIpp && name === "community_service")) continue;
-      const page = await fetchRefreshPage(path);
-      if (page.expired) return result({error_code: "SESSION_LOST"}, 403);
-      if (page.failed) return result({error_code: "UPSTREAM_PAGE"}, 502);
-      if (/qualityassurance|survey/i.test(page.url.pathname)) return result({error_code: "SURVEY_REQUIRED"}, 409);
-      html[name] = page.html;
-    }
-    let surveyRequired = false;
-    if (datasets.includes("lms_gateway") && !lmsCookies.size) {
-      const page = await fetchRefreshPage("/Sys/Common/GoToLMS.aspx", true);
-      if (page.expired) return result({error_code: "SESSION_LOST"}, 403);
-      if (page.failed) return result({error_code: "UPSTREAM_GATEWAY"}, 502);
-      surveyRequired = /qualityassurance|survey/i.test(page.url.pathname) ||
-        /QualityAssuranceSurveys|Surveys \(Pending\)|Complete\/evaluate the surveys first/i.test(page.html);
-      if (surveyRequired) lmsCookies.clear();
-      else if (page.url.origin !== LMS_ORIGIN || !lmsCookies.size) {
-        return result({error_code: "UPSTREAM_GATEWAY"}, 502);
+    async function collectPages() {
+      const html = {};
+      for (const [name, path] of pages) {
+        if (!datasets.includes(name) || (isIpp && name === "community_service")) continue;
+        const page = await fetchRefreshPage(path);
+        if (page.expired) return result({error_code: "SESSION_LOST"}, 403);
+        if (page.failed) return result({error_code: "UPSTREAM_PAGE"}, 502);
+        if (/qualityassurance|survey/i.test(page.url.pathname)) return result({error_code: "SURVEY_REQUIRED"}, 409);
+        html[name] = page.html;
       }
+      let surveyRequired = false;
+      if (datasets.includes("lms_gateway") && !lmsCookies.size) {
+        const page = await fetchRefreshPage("/Sys/Common/GoToLMS.aspx", true);
+        if (page.expired) return result({error_code: "SESSION_LOST"}, 403);
+        if (page.failed) return result({error_code: "UPSTREAM_GATEWAY"}, 502);
+        surveyRequired = /qualityassurance|survey/i.test(page.url.pathname) ||
+          /QualityAssuranceSurveys|Surveys \(Pending\)|Complete\/evaluate the surveys first/i.test(page.html);
+        if (surveyRequired) lmsCookies.clear();
+        else if (page.url.origin !== LMS_ORIGIN || !lmsCookies.size) {
+          return result({error_code: "UPSTREAM_GATEWAY"}, 502);
+        }
+      }
+      return result({
+        success: true, html, survey_required: surveyRequired,
+        session: {cms: Object.fromEntries(cookieMap), lms: Object.fromEntries(lmsCookies)}
+      });
     }
-    return result({
-      success: true, html, survey_required: surveyRequired,
-      session: {cms: Object.fromEntries(cookieMap), lms: Object.fromEntries(lmsCookies)}
-    });
+
+    if (payload.session) {
+      if (!restoreCookies(payload.session.cms, cookieMap) || !cookieMap.size ||
+          !restoreCookies(payload.session.lms, lmsCookies)) {
+        return result({error_code: "SESSION_LOST"}, 403);
+      }
+      if (payload.reopen_lms === true) lmsCookies.clear();
+      return await collectPages();
+    }
+
+    // A fresh sign-in can lose its session before the first protected page.
+    // Retry once on the same invocation, with fresh form state and the same deadline.
+    for (let attempt = 0; attempt < 2 && !refreshSignal.aborted; attempt++) {
+      const login = await attemptLogin(await getViewState(true, refreshSignal));
+      if (login.isRealBadPassword) return result({error_code: "REAL_BAD_PASSWORD"}, 401);
+      if (!login.success) continue;
+
+      referer = login.finalUrl;
+      lmsCookies.clear();
+      const response = await collectPages();
+      if (response.status !== 403 || attempt === 1) return response;
+      await response.body?.cancel();
+    }
+    return result({error_code: "SESSION_LOST"}, 502);
   }
 
   // 1. Get ViewState & perform login (always force fresh for login)

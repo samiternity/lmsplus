@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.utils import enhanced_scraper
 from app.utils import scrape_session as scraper
 from lms_mcp.store import MemoryStore
 
@@ -130,3 +131,45 @@ def test_verified_bad_password_does_not_fail_over(account, monkeypatch):
     with pytest.raises(scraper.ScrapeRefreshError, match="BAD_CREDENTIALS"):
         scraper.refresh_university(account, ("profile",))
     assert calls == [FIRST]
+
+
+@pytest.mark.parametrize(("worker_finishes_at", "expected_outcome"), [(22, "completed"), (46, "timeout")])
+def test_assignment_sync_waits_for_the_worker(account, monkeypatch, caplog, worker_finishes_at, expected_outcome):
+    manager = enhanced_scraper.MultiAccountScraperManager()
+    monkeypatch.setattr(manager, "_update_sync_status", lambda *args, **kwargs: None)
+    worker = {"done": False, "success": False}
+    manager._lms_workers[account.account_id] = worker
+    elapsed = 0.0
+
+    def sleep(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+        if elapsed >= worker_finishes_at:
+            worker.update(success=True, done=True)
+
+    monkeypatch.setattr(enhanced_scraper, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
+    completed = []
+    failed = []
+    with caplog.at_level("INFO", logger=enhanced_scraper.__name__):
+        manager._fetch_and_cache_lms_assignments_step(account, None, completed, failed)
+    successful = expected_outcome == "completed"
+    assert completed == (["assignments"] if successful else [])
+    assert failed == ([] if successful else ["assignments"])
+    assert f"LMS assignments wait outcome={expected_outcome}" in caplog.text
+
+
+def test_assignment_worker_marks_partial_results_as_failed(account, monkeypatch):
+    from app.services import lms_dashboard_service, lms_service
+
+    manager = enhanced_scraper.MultiAccountScraperManager()
+    monkeypatch.setattr(lms_service, "LMSService", lambda **kwargs: None)
+    monkeypatch.setattr(
+        lms_dashboard_service.LMSDashboardService,
+        "_fetch_and_cache_assignments",
+        lambda *args: {"all_assignments": [{"title": "Fixture"}], "failed_courses": ["Fixture"]},
+    )
+    manager._launch_concurrent_lms_assignments(account, SimpleNamespace(session=None))
+    worker = manager._lms_workers[account.account_id]
+    worker["thread"].join(timeout=2)
+    assert worker["done"] is True
+    assert worker["success"] is False

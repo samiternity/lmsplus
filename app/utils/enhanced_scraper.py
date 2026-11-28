@@ -1,6 +1,8 @@
 # app/utils/enhanced_scraper.py
+import logging
 import os
 import sys
+import time
 import requests
 from app.utils.proxy_transport import macro_endpoints, proxy_request
 from app.utils.scrape_session import (
@@ -13,6 +15,10 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime
 from bs4 import BeautifulSoup
+
+
+logger = logging.getLogger(__name__)
+LMS_ASSIGNMENTS_WAIT_SECONDS = 45
 
 
 class EnhancedCMSScraper(BahriaCMSScraper):
@@ -1076,7 +1082,7 @@ class MultiAccountScraperManager:
         
         with self._lock:
             existing = self._lms_workers.get(account_id)
-            if existing and existing.get('thread') and existing['thread'].is_alive():
+            if existing and not existing.get('done'):
                 return
             
             event = threading.Event()
@@ -1102,7 +1108,6 @@ class MultiAccountScraperManager:
                         pass
 
                     if is_testing:
-                        worker_info['done'] = True
                         worker_info['success'] = True
                         return
 
@@ -1116,16 +1121,14 @@ class MultiAccountScraperManager:
                             cache_key = f"pending_assignments:{account_id}"
                             result = dashboard_svc._fetch_and_cache_assignments(account_id, cache_key)
 
-                            if isinstance(result, dict) and result.get('error') and not result.get('all_assignments'):
-                                err_str = str(result.get('error'))
+                            if dashboard_svc._refresh_failed(result):
+                                error = result.get('error') or result.get('warning') or 'Assignment refresh incomplete'
+                                err_str = str(error)
                                 if 'survey' in err_str.lower():
                                     raise CMSSurveyRequiredError("Mandatory CMS surveys must be completed before LMS can be accessed")
-                                print(f"[{account_id}] Concurrent LMS assignments non-fatal error: {result.get('error')}")
-                                worker_info['done'] = True
-                                worker_info['success'] = False
-                                worker_info['error'] = result.get('error')
+                                print(f"[{account_id}] Concurrent LMS assignments non-fatal error: {error}")
+                                worker_info['error'] = error
                             else:
-                                worker_info['done'] = True
                                 worker_info['success'] = True
                             break
 
@@ -1149,8 +1152,7 @@ class MultiAccountScraperManager:
                             action = worker_info.get('resolution_action')
                             if action == 'skip':
                                 print(f"[{account_id}] Survey skipped by user.")
-                                worker_info['done'] = True
-                                worker_info['success'] = False
+                                worker_info['survey_blocked'] = False
                                 worker_info['error'] = 'Skipped by user'
                                 break
                             elif action == 'resume':
@@ -1168,27 +1170,25 @@ class MultiAccountScraperManager:
                                     print(f"[{account_id}] Cookie refresh warning after survey: {ce}")
                                 continue
                             else:
-                                worker_info['done'] = True
-                                worker_info['success'] = False
+                                worker_info['survey_blocked'] = False
                                 break
 
                         except Exception as e:
                             print(f"[{account_id}] Concurrent LMS assignments exception: {e}")
-                            worker_info['done'] = True
-                            worker_info['success'] = False
                             worker_info['error'] = str(e)
                             break
                 except Exception as fatal_e:
                     print(f"[{account_id}] Fatal error in concurrent LMS worker: {fatal_e}")
-                    worker_info['done'] = True
-                    worker_info['success'] = False
                     worker_info['error'] = str(fatal_e)
 
-            if app_obj:
-                with app_obj.app_context():
+            try:
+                if app_obj:
+                    with app_obj.app_context():
+                        run_job()
+                else:
                     run_job()
-            else:
-                run_job()
+            finally:
+                worker_info['done'] = True
 
         t = threading.Thread(target=worker_target)
         t.daemon = True
@@ -1245,7 +1245,6 @@ class MultiAccountScraperManager:
 
     def _fetch_and_cache_lms_assignments_step(self, account: CMSAccount, scraper: EnhancedCMSScraper, completed_steps: list, failed_steps: list, step_delay: float = 0.0):
         """Wait for concurrent LMS assignment snapshot worker or fetch directly if not started."""
-        import time
         account_id = account.account_id
 
         self._update_sync_status(
@@ -1261,23 +1260,26 @@ class MultiAccountScraperManager:
 
         worker_info = self._lms_workers.get(account_id)
         if worker_info:
-            # Concurrent worker was launched! Wait for completion with bounded timeout.
-            start_wait = time.time()
+            started = time.monotonic()
+            deadline = started + LMS_ASSIGNMENTS_WAIT_SECONDS
             while not worker_info.get('done'):
                 if worker_info.get('survey_blocked'):
-                    # Wait for user resolution
                     time.sleep(0.3)
+                    deadline = time.monotonic() + LMS_ASSIGNMENTS_WAIT_SECONDS
                     continue
 
-                if time.time() - start_wait > 12.0:
-                    print(f"[{account_id}] Timed out waiting for concurrent LMS assignments worker.")
+                if time.monotonic() >= deadline:
                     break
                 time.sleep(0.1)
 
-            if worker_info.get('success'):
+            if worker_info.get('done') and worker_info.get('success'):
                 completed_steps.append('assignments')
+                outcome = 'completed'
             else:
                 failed_steps.append('assignments')
+                outcome = 'failed' if worker_info.get('done') else 'timeout'
+            logger.info("LMS assignments wait outcome=%s elapsed_ms=%d",
+                        outcome, (time.monotonic() - started) * 1000)
         else:
             # Direct synchronous execution fallback
             is_testing = False
@@ -1301,8 +1303,9 @@ class MultiAccountScraperManager:
                         cache_key = f"pending_assignments:{account_id}"
                         result = dashboard_svc._fetch_and_cache_assignments(account_id, cache_key)
 
-                        if isinstance(result, dict) and result.get('error') and not result.get('all_assignments'):
-                            err_str = str(result.get('error'))
+                        if dashboard_svc._refresh_failed(result):
+                            error = result.get('error') or result.get('warning') or 'Assignment refresh incomplete'
+                            err_str = str(error)
                             if 'survey' in err_str.lower():
                                 raise CMSSurveyRequiredError("Mandatory CMS surveys must be completed before LMS can be accessed")
                             print(f"[{account_id}] LMS assignments returned non-fatal error: {result.get('error')}")
