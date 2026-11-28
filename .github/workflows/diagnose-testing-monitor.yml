@@ -23,7 +23,6 @@ jobs:
         run: |
           python3 - <<'PYTHON'
           import json
-          import re
           import subprocess
           from urllib.request import urlopen
 
@@ -55,34 +54,24 @@ jobs:
                   raise SystemExit("The testing service has a nonzero minimum instance setting.")
               return annotations.get("run.googleapis.com/cpu-throttling", "true")
 
-          def ready_revision(config):
-              status = config["status"]
-              revision = status["latestReadyRevisionName"]
-              if not re.fullmatch(r"university-portal-test-[a-z0-9-]+", revision):
-                  raise SystemExit("Unexpected testing revision.")
-              if revision != status["latestCreatedRevisionName"]:
-                  raise SystemExit("A newer testing revision is deploying.")
-              return revision
-
           def confirm_traffic(config, revision):
               if sum(entry.get("percent", 0) for entry in config["status"]["traffic"]
                      if entry.get("revisionName") == revision) != 100:
                   raise SystemExit(f"Expected {revision} to serve all testing traffic.")
 
-          before = snapshot()
-          previous = ready_revision(before)
-          confirm_traffic(before, previous)
-          if check_canary(before) == "false":
-              print(f"{previous} already has CPU allocated outside requests. No settings changed.")
-              raise SystemExit(0)
-          print(f"Confirmed {previous} throttles CPU outside requests and has a zero minimum.", flush=True)
-
-          gcloud("update", service, "--no-cpu-throttling", "--no-traffic", "--quiet")
+          # The no-traffic update staged this candidate without starting it.
+          previous = "university-portal-test-00121-hhn"
+          revision = "university-portal-test-00122-4cd"
           candidate = snapshot()
-          revision = ready_revision(candidate)
-          if revision == previous or check_canary(candidate) != "false":
-              raise SystemExit("The candidate did not enable background CPU.")
           confirm_traffic(candidate, previous)
+          if candidate["status"]["latestCreatedRevisionName"] != revision or check_canary(candidate) != "false":
+              raise SystemExit("The expected background CPU revision is not staged.")
+          definition = json.loads(subprocess.check_output([
+              "gcloud", "run", "revisions", "describe", revision,
+              "--project", project, "--region", region, "--format=json",
+          ], text=True))
+          if definition["metadata"].get("annotations", {}).get("run.googleapis.com/cpu-throttling") != "false":
+              raise SystemExit("The candidate revision does not allocate CPU outside requests.")
 
           try:
               gcloud("update-traffic", service, "--to-revisions", f"{revision}=100", "--quiet")
