@@ -7,7 +7,7 @@ permissions:
 
 jobs:
   diagnose:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/codex/testing-scrape-speed'
     runs-on: ubuntu-latest
     environment: testing
     steps:
@@ -18,53 +18,79 @@ jobs:
         with:
           credentials_json: ${{ secrets.GCP_SA_KEY_TESTING }}
       - uses: google-github-actions/setup-gcloud@v2
-      - name: Count testing refresh failures
+      - name: Read sanitized scrape timings and assignment failure categories
         shell: bash
         run: |
           umask 077
           entries=$(mktemp)
-          trap 'rm -f "$entries"' EXIT
-          if ! gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="university-portal-test" AND (httpRequest.requestUrl:"/lms/api/dashboard/pending-assignments?force_refresh=true" OR "GET_OPTIONS_ERROR" OR "NO_SEMESTERS" OR "NO_COURSES" OR "COURSE_FETCH_ERROR" OR "FETCH_ASSIGNMENTS_ERROR" OR "API_PENDING_ASSIGNMENTS_ERROR")' --project unitrack-testing --freshness=1h --limit=200 --format=json > "$entries" 2>/dev/null; then
-            echo 'Could not read testing logs.'
-            exit 1
-          fi
-          python - "$entries" <<'PY'
+          service=$(mktemp)
+          trap 'rm -f "$entries" "$service"' EXIT
+          gcloud run services describe university-portal-test --project=unitrack-testing --region=us-central1 --format=json > "$service"
+          gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="university-portal-test" AND resource.labels.revision_name="university-portal-test-00121-hhn" AND (textPayload:"University refresh datasets=" OR textPayload:"LMS assignments wait" OR textPayload:"Assignments.php" OR textPayload:"Concurrent LMS assignments" OR jsonPayload.operation="fetch_and_cache_assignments" OR jsonPayload.operation="get_assignments_options" OR jsonPayload.operation="fetch_assignments" OR jsonPayload.message:"Failed to fetch course" OR jsonPayload.message:"Error fetching assignments" OR httpRequest.requestUrl:"/refresh-all-data")' --project=unitrack-testing --freshness=3h --limit=200 --format=json > "$entries"
+          python3 - "$entries" "$service" <<'PYTHON'
           import json
+          import re
           import sys
-          from collections import Counter
+          from urllib.parse import urlsplit
 
-          reasons = (
-              'GET_OPTIONS_ERROR', 'NO_SEMESTERS', 'NO_COURSES',
-              'COURSE_FETCH_ERROR', 'FETCH_ASSIGNMENTS_ERROR',
-              'API_PENDING_ASSIGNMENTS_ERROR',
-              'No semesters returned from LMS',
-              'University returned a different course',
-              'University course context could not be verified',
-              'The university assignment table was not recognized',
-              'Assignment identities are ambiguous or missing',
-              'Failed to save assignments snapshot',
-              'Session expired',
-              'Request timeout',
-          )
-          counts = Counter()
-          statuses = Counter()
-          slow_requests = 0
-          with open(sys.argv[1], encoding='utf-8') as handle:
-              for entry in json.load(handle):
-                  request = entry.get('httpRequest', {})
-                  if request:
-                      status = request.get('status')
-                      if isinstance(status, int) and 100 <= status <= 599:
-                          statuses[status] += 1
-                      latency = request.get('latency', '')
-                      if latency.endswith('s') and float(latency[:-1]) >= 60:
-                          slow_requests += 1
+          with open(sys.argv[2]) as handle:
+              service = json.load(handle)
+          annotations = service["spec"]["template"]["metadata"].get("annotations", {})
+          cpu_mode = annotations.get("run.googleapis.com/cpu-throttling", "true")
+          print("CPU outside requests:", "allocated" if cpu_mode == "false" else "throttled")
+
+          reasons = {
+              "COURSE_FETCH_ERROR": "course fetch error",
+              "different course": "wrong course HTML",
+              "course context could not be verified": "course context missing",
+              "assignment table was not recognized": "assignment table missing",
+              "Failed to save assignments snapshot": "snapshot write failure",
+              "NO_SEMESTERS": "semester options missing",
+              "NO_COURSES": "course options missing",
+              "GET_OPTIONS_ERROR": "options request failure",
+              "Failed to fetch course": "course fetch failure",
+              "Session expired": "LMS session expired",
+              "Timeout": "request timeout",
+              "survey": "survey gate",
+          }
+          metrics = [
+              re.compile(r"University refresh datasets=([a-z_,]+) outcome=([a-zA-Z_]+) elapsed_ms=(\d+)"),
+              re.compile(r"LMS assignments wait outcome=(completed|failed|timeout) elapsed_ms=(\d+)"),
+          ]
+          with open(sys.argv[1]) as handle:
+              entries = json.load(handle)
+          for entry in reversed(entries):
+              timestamp = entry.get("timestamp", "")
+              if not re.fullmatch(r"[0-9TZ:.-]+", timestamp):
+                  continue
+              data = entry.get("jsonPayload", {})
+              message = entry.get("textPayload") or data.get("message") or ""
+              for pattern in metrics:
+                  match = pattern.search(message)
+                  if match:
+                      print(timestamp, match[0])
+                      break
+              else:
+                  http = entry.get("httpRequest", {})
+                  if urlsplit(http.get("requestUrl", "")).path == "/refresh-all-data":
+                      print(timestamp, "full refresh triggered")
+                  elif match := re.search(r"Assignments[.]php.* HTTP/[0-9.]+[\"] (\d{3})", message):
+                      print(timestamp, "LMS assignment page HTTP", match[1])
+                  elif data.get("operation") in {"get_assignments_options", "fetch_and_cache_assignments", "fetch_assignments"}:
+                      operation = data["operation"]
+                      if "duration=" in message:
+                          has_duration = re.search(r"duration=(\d+(?:[.]\d+)?)", message)
+                      else:
+                          has_duration = None
+                      if isinstance(data.get("duration"), (float, int)):
+                          print(timestamp, operation, "seconds", data["duration"])
+                      elif has_duration:
+                          print(timestamp, operation, "seconds", has_duration[1])
+                      else:
+                          print(timestamp, operation)
                   else:
-                      body = json.dumps(entry)
-                      counts.update(reason for reason in reasons if reason in body)
-          print(json.dumps({
-              'request_status_counts': dict(statuses),
-              'requests_at_least_60_seconds': slow_requests,
-              'error_counts': dict(counts),
-          }, sort_keys=True))
-          PY
+                      for marker, reason in reasons.items():
+                          if marker.lower() in message.lower():
+                              print(timestamp, reason)
+                              break
+          PYTHON
