@@ -88,6 +88,21 @@ def test_overlapping_expired_scrapes_share_one_cms_recovery(account, monkeypatch
     assert logins == [FIRST, FIRST]
 
 
+def test_cold_recovery_logs_why_the_saved_session_was_rejected(account, monkeypatch, caplog):
+    def request(endpoint, payload, _deadline):
+        if 'session' in payload:
+            raise scraper.ScrapeRefreshError('SESSION_LOST', stage='profile')
+        return bundle()
+
+    monkeypatch.setattr(scraper, '_request', request)
+    scraper.refresh_university(account, ('profile',))
+    with caplog.at_level('INFO', logger=scraper.__name__):
+        result = scraper.refresh_university(account, ('profile',))
+    assert result['mode'] == 'cold'
+    assert 'resume_error=SESSION_LOST resume_stage=profile' in caplog.text
+    assert scraper.ScrapeRefreshError('SESSION_LOST', stage='custom value').stage == 'unknown'
+
+
 def test_changed_credentials_do_not_reuse_saved_cookies(account, monkeypatch):
     calls = []
 

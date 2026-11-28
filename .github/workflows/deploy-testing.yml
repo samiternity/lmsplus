@@ -107,7 +107,18 @@ jobs:
           response = conn.getresponse()
           if response.status != 400 or json.loads(response.read()).get('error_code') != 'INVALID_DATASETS':
               raise SystemExit('The testing Worker did not recognize the refresh action.')
-          print('The testing Worker recognized the refresh action without contacting CMS.')
+          conn.request('POST', '/?macro=true', json.dumps({
+              'action': 'refresh', 'username': 'synthetic',
+              'session': {'cms': {}, 'lms': {}}, 'datasets': ['profile'],
+          }), headers={
+              'Content-Type': 'application/json',
+              'X-LMS-Proxy-Key': os.environ['TESTING_PROXY_KEY'],
+          })
+          response = conn.getresponse()
+          result = json.loads(response.read())
+          if response.status != 403 or result != {'error_code': 'SESSION_LOST', 'stage': 'saved_cookies'}:
+              raise SystemExit('The testing Worker did not report cookie validation failure.')
+          print('Verified the testing Worker reports the session failure stage without contacting CMS.')
           PYTHON
 
       - name: Build and Deploy to Cloud Run
@@ -120,6 +131,7 @@ jobs:
           flags: >-
             --allow-unauthenticated
             --min-instances=0
+            ${{ github.ref == 'refs/heads/codex/testing-scrape-speed' && '--no-cpu-throttling' || '' }}
             --memory=1Gi
             --add-volume=name=mcp-ram,type=in-memory,size-limit=128Mi
             --add-volume-mount=volume=mcp-ram,mount-path=/mcp-ram
@@ -194,7 +206,10 @@ jobs:
               raise SystemExit('The new testing revision is not ready and serving all testing traffic.')
           if any(env.get(name) != value for name, value in expected.items()):
               raise SystemExit('The testing scrape settings are not active.')
-          print(f'Verified {revision} serves 100% of testing traffic with session reuse enabled.')
+          annotations = service['spec']['template']['metadata'].get('annotations', {})
+          if annotations.get('run.googleapis.com/cpu-throttling') != 'false':
+              raise SystemExit('The testing revision must keep CPU available to background jobs.')
+          print(f'Verified {revision} serves 100% of testing traffic with background CPU and session reuse enabled.')
           PYTHON
 
       - name: Deploy Firebase Hosting

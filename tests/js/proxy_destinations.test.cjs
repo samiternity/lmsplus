@@ -98,8 +98,17 @@ for (const [name, source] of [['Worker', workerSource], ['Supabase', supabaseSou
     });
     const response = await macro(handle, 'refresh', {datasets: ['attendance'], session: {cms: {cms: 'expired'}, lms: {}}});
     assert.equal(response.status, 403);
-    assert.deepEqual(await response.json(), {error_code: 'SESSION_LOST'});
+    assert.deepEqual(await response.json(), {error_code: 'SESSION_LOST', stage: 'attendance'});
     assert.equal(requests.length, 1);
+  });
+
+  test(name + ' labels cookie validation failures before reaching CMS', async () => {
+    const handle = proxy(source, () => assert.fail('missing cookies reached the university'));
+    const response = await macro(handle, 'refresh', {
+      datasets: ['profile'], session: {cms: {}, lms: {}}, password: undefined,
+    });
+    assert.equal(response.status, 403);
+    assert.deepEqual(await response.json(), {error_code: 'SESSION_LOST', stage: 'saved_cookies'});
   });
 
   test(name + ' retries a dropped fresh session once with a new login form', async () => {

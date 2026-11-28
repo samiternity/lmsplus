@@ -493,7 +493,7 @@ async function handleMacroRequest(payload) {
       for (const [name, path] of pages) {
         if (!datasets.includes(name) || (isIpp && name === "community_service")) continue;
         const page = await fetchRefreshPage(path);
-        if (page.expired) return result({error_code: "SESSION_LOST"}, 403);
+        if (page.expired) return result({error_code: "SESSION_LOST", stage: name}, 403);
         if (page.failed) return result({error_code: "UPSTREAM_PAGE"}, 502);
         if (/qualityassurance|survey/i.test(page.url.pathname)) return result({error_code: "SURVEY_REQUIRED"}, 409);
         html[name] = page.html;
@@ -501,7 +501,7 @@ async function handleMacroRequest(payload) {
       let surveyRequired = false;
       if (datasets.includes("lms_gateway") && !lmsCookies.size) {
         const page = await fetchRefreshPage("/Sys/Common/GoToLMS.aspx", true);
-        if (page.expired) return result({error_code: "SESSION_LOST"}, 403);
+        if (page.expired) return result({error_code: "SESSION_LOST", stage: "lms_gateway"}, 403);
         if (page.failed) return result({error_code: "UPSTREAM_GATEWAY"}, 502);
         surveyRequired = /qualityassurance|survey/i.test(page.url.pathname) ||
           /QualityAssuranceSurveys|Surveys \(Pending\)|Complete\/evaluate the surveys first/i.test(page.html);
@@ -519,7 +519,7 @@ async function handleMacroRequest(payload) {
     if (payload.session) {
       if (!restoreCookies(payload.session.cms, cookieMap) || !cookieMap.size ||
           !restoreCookies(payload.session.lms, lmsCookies)) {
-        return result({error_code: "SESSION_LOST"}, 403);
+        return result({error_code: "SESSION_LOST", stage: "saved_cookies"}, 403);
       }
       if (payload.reopen_lms === true) lmsCookies.clear();
       return await collectPages();

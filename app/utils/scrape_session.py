@@ -22,11 +22,15 @@ _transport = threading.local()
 _refresh_timeout = 24
 _session_lifetime = 30 * 60
 _failure_lifetime = 2
+_session_failure_stages = frozenset({
+    "saved_cookies", "profile", "timetable", "attendance", "community_service", "gpa", "lms_gateway",
+})
 
 
 class ScrapeRefreshError(RuntimeError):
-    def __init__(self, code):
+    def __init__(self, code, *, stage=None):
         self.code = code
+        self.stage = stage if isinstance(stage, str) and stage in _session_failure_stages else "unknown"
         super().__init__(f"University refresh failed ({code})")
 
 
@@ -77,7 +81,7 @@ def _request(endpoint, payload, deadline):
                 return body
             code = body.get("error_code")
             if code in {"SESSION_LOST", "UPSTREAM_PAGE", "UPSTREAM_GATEWAY"}:
-                raise ScrapeRefreshError(code)
+                raise ScrapeRefreshError(code, stage=body.get("stage"))
             if response.status_code == 401 and code == "REAL_BAD_PASSWORD":
                 raise ScrapeRefreshError("BAD_CREDENTIALS")
             if response.status_code == 409 and code == "SURVEY_REQUIRED":
@@ -104,13 +108,16 @@ def refresh_university(account, datasets, *, institute_id=None, rejected_lms=Non
     except Exception as error:
         _log_refresh(started, datasets, "SESSION_STORE_UNAVAILABLE")
         raise ScrapeRefreshError("SESSION_STORE_UNAVAILABLE") from error
-    _log_refresh(started, datasets, result["mode"])
+    _log_refresh(started, datasets, result["mode"], result.get("resume_failure"))
     return result
 
 
-def _log_refresh(started, datasets, outcome):
-    logger.info("University refresh datasets=%s outcome=%s elapsed_ms=%d",
-                ",".join(datasets), outcome, (time.monotonic() - started) * 1000)
+def _log_refresh(started, datasets, outcome, resume_failure=None):
+    detail = ""
+    if resume_failure:
+        detail = f" resume_error={resume_failure['code']} resume_stage={resume_failure['stage']}"
+    logger.info("University refresh datasets=%s outcome=%s elapsed_ms=%d%s",
+                ",".join(datasets), outcome, (time.monotonic() - started) * 1000, detail)
 
 
 def _refresh(account, datasets, institute_id, rejected_lms, deadline):
@@ -130,6 +137,7 @@ def _refresh(account, datasets, institute_id, rejected_lms, deadline):
     }
     owner = uuid4().hex
     record = store.get(key) or {}
+    resume_error = None
 
     def usable(record):
         if record.get("expires_at", 0) <= time.time():
@@ -154,6 +162,7 @@ def _refresh(account, datasets, institute_id, rejected_lms, deadline):
                 except ScrapeRefreshError as error:
                     if error.code not in {"SESSION_LOST", "PROXY_UNAVAILABLE"}:
                         raise
+                    resume_error = error
                 else:
                     return _publish_warm(store, key, doc_id, record, state, data)
 
@@ -195,6 +204,7 @@ def _refresh(account, datasets, institute_id, rejected_lms, deadline):
                 except ScrapeRefreshError as error:
                     if error.code not in {"SESSION_LOST", "PROXY_UNAVAILABLE"}:
                         raise
+                    resume_error = error
                 else:
                     result = _publish_recovery(store, key, doc_id, owner, fingerprint,
                                                state["endpoint"], data, record["expires_at"], "reopened_lms")
@@ -213,6 +223,8 @@ def _refresh(account, datasets, institute_id, rejected_lms, deadline):
                 else:
                     result = _publish_recovery(store, key, doc_id, owner, fingerprint, endpoint,
                                                data, time.time() + _session_lifetime, "cold")
+                    if resume_error:
+                        result["resume_failure"] = {"code": resume_error.code, "stage": resume_error.stage}
                     published = True
                     return result
             raise last_error
