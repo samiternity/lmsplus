@@ -1044,6 +1044,7 @@
 {% endblock %}
 
 {% block extra_js %}
+<script src="{{ url_for('static', filename='js/sync-status.js') }}"></script>
 <script>
     document.addEventListener('DOMContentLoaded', function () {
         // Set today's date
@@ -1090,8 +1091,7 @@
         const overlaySpinner = document.getElementById('overlaySpinner');
         const overlayDismiss = document.getElementById('overlayDismissBtn');
 
-        let refreshPollTimer = null;
-        let refreshPollCount = 0;
+        let refreshStartedAt = 0;
         let refreshFinished = false;
         const STEPS = ['auth', 'profile', 'timetable', 'attendance', 'gpa', 'assignments'];
 
@@ -1116,8 +1116,7 @@
         };
 
         function finishLiveRefresh(errorMessage) {
-            clearInterval(refreshPollTimer);
-            refreshPollTimer = null;
+            refreshPoller.stop();
             refreshFinished = true;
             if (refreshIcon) refreshIcon.classList.remove('fa-spin');
             if (refreshBtn) {
@@ -1143,67 +1142,60 @@
             }, 900);
         }
 
-        function pollRefreshStatus() {
-            refreshPollCount++;
-            if (refreshPollCount > 15 && overlayDismiss) {
+        const refreshPoller = window.createSyncStatusPoller(data => {
+            if (Date.now() - refreshStartedAt >= 15000 && overlayDismiss) {
                 overlayDismiss.style.display = 'inline-block';
             }
+            const pct = Math.max(10, Math.min(100, data.progress || 10));
+            if (overlayBar) overlayBar.style.width = `${pct}%`;
+            if (overlayPct) overlayPct.textContent = `${pct}% Complete`;
+            if (overlayStatus) {
+                overlayStatus.textContent = data.sub_message || data.status_message || 'Connecting to university CMS...';
+            }
 
-            fetch('/api/sync/status')
-                .then(res => res.json())
-                .then(data => {
-                    if (!data) return;
-                    const pct = Math.max(10, Math.min(100, data.progress || 10));
-                    if (overlayBar) overlayBar.style.width = `${pct}%`;
-                    if (overlayPct) overlayPct.textContent = `${pct}% Complete`;
-                    if (overlayStatus) {
-                        overlayStatus.textContent = data.sub_message || data.status_message || 'Connecting to university CMS...';
-                    }
+            const completed = data.completed_steps || [];
+            const failed = data.failed_steps || [];
+            const current = data.current_step || 'auth';
 
-                    const completed = data.completed_steps || [];
-                    const failed = data.failed_steps || [];
-                    const current = data.current_step || 'auth';
+            // Attendance and CSP hours map to step-attendance
+            const isAttendanceDone = completed.includes('attendance') && (completed.includes('community_service') || current === 'gpa');
+            const isAttendanceActive = (current === 'attendance' || current === 'community_service') && data.is_syncing;
+            const isAttendanceFailed = failed.includes('attendance') || failed.includes('community_service');
 
-                    // Attendance and CSP hours map to step-attendance
-                    const isAttendanceDone = completed.includes('attendance') && (completed.includes('community_service') || current === 'gpa');
-                    const isAttendanceActive = (current === 'attendance' || current === 'community_service') && data.is_syncing;
-                    const isAttendanceFailed = failed.includes('attendance') || failed.includes('community_service');
+            STEPS.forEach(s => {
+                if (s === 'attendance') {
+                    if (isAttendanceFailed) updateStep(s, 'warning');
+                    else if (isAttendanceDone) updateStep(s, 'done');
+                    else if (isAttendanceActive) updateStep(s, 'active');
+                    else updateStep(s, 'waiting');
+                } else {
+                    if (completed.includes(s)) updateStep(s, 'done');
+                    else if (failed.includes(s)) updateStep(s, 'warning');
+                    else if (s === current && data.is_syncing) updateStep(s, 'active');
+                    else updateStep(s, 'waiting');
+                }
+            });
 
-                    STEPS.forEach(s => {
-                        if (s === 'attendance') {
-                            if (isAttendanceFailed) updateStep(s, 'warning');
-                            else if (isAttendanceDone) updateStep(s, 'done');
-                            else if (isAttendanceActive) updateStep(s, 'active');
-                            else updateStep(s, 'waiting');
-                        } else {
-                            if (completed.includes(s)) updateStep(s, 'done');
-                            else if (failed.includes(s)) updateStep(s, 'warning');
-                            else if (s === current && data.is_syncing) updateStep(s, 'active');
-                            else updateStep(s, 'waiting');
-                        }
-                    });
-
-                    if (!data.is_syncing) {
-                        if (!failed.length && current === 'completed') {
-                            finishLiveRefresh();
-                        } else if (failed.length === 1 && failed[0] === 'assignments') {
-                            finishLiveRefresh('Assignments could not be refreshed. Other records are available.');
-                        } else {
-                            finishLiveRefresh('Refresh incomplete. Some records may still be out of date.');
-                        }
-                    }
-                })
-                .catch(err => console.warn('Refresh status error:', err));
-        }
-
-        function startRefreshPolling() {
-            if (refreshPollTimer) clearInterval(refreshPollTimer);
-            refreshPollTimer = setInterval(pollRefreshStatus, 1000);
-            pollRefreshStatus();
-        }
+            if (!data.is_syncing) {
+                if (!failed.length && current === 'completed') {
+                    finishLiveRefresh();
+                } else if (failed.length === 1 && failed[0] === 'assignments') {
+                    finishLiveRefresh('Assignments could not be refreshed. Other records are available.');
+                } else {
+                    finishLiveRefresh('Refresh incomplete. Some records may still be out of date.');
+                }
+            }
+        }, status => {
+            if (overlayStatus) {
+                overlayStatus.textContent = status === 429
+                    ? 'Status checks are rate-limited. Checking again shortly.'
+                    : 'Could not check refresh status. Retrying…';
+            }
+            if (overlayDismiss) overlayDismiss.style.display = 'inline-block';
+        });
 
         function startLiveRefresh(poll = true) {
-            refreshPollCount = 0;
+            refreshStartedAt = Date.now();
             refreshFinished = false;
             if (overlay) {
                 overlay.style.display = 'flex';
@@ -1227,7 +1219,7 @@
                 refreshBtn.style.opacity = '0.6';
             }
 
-            if (poll) startRefreshPolling();
+            if (poll) refreshPoller.start();
         }
 
         if (refreshBtn) {
@@ -1238,7 +1230,7 @@
                     .then(res => res.json())
                     .then(data => {
                         if (data?.success) {
-                            startRefreshPolling();
+                            refreshPoller.start();
                         } else {
                             finishLiveRefresh(data?.error || 'Could not start the refresh. Please try again.');
                         }

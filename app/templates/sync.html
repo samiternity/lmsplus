@@ -874,10 +874,10 @@
 {% endblock %}
 
 {% block extra_js %}
+<script src="{{ url_for('static', filename='js/sync-status.js') }}"></script>
 <script>
 (function() {
     const STEPS_ORDER = ['auth', 'profile', 'timetable', 'attendance', 'gpa', 'assignments'];
-    let pollInterval = null;
     let consecutiveErrors = 0;
     let isFinished = false;
 
@@ -1134,7 +1134,7 @@
 
         // Check for hard login failure
         if (failed.includes('auth') && !data.is_syncing) {
-            clearInterval(pollInterval);
+            statusPoller.stop();
             runningView.style.display = 'none';
             errorView.style.display = 'block';
 
@@ -1181,7 +1181,7 @@
 
         // Completion or halt check
         if (!data.is_syncing) {
-            clearInterval(pollInterval);
+            statusPoller.stop();
             if (current === 'completed' || pct >= 100 || completed.length >= 2) {
                 finishSetup();
             } else {
@@ -1194,7 +1194,7 @@
     function finishSetup() {
         if (isFinished) return;
         isFinished = true;
-        clearInterval(pollInterval);
+        statusPoller.stop();
 
         progressBar.style.width = '100%';
         progressPct.textContent = '100%';
@@ -1218,25 +1218,16 @@
         }, 1500);
     }
 
-    function pollStatus() {
-        fetch('/api/sync/status')
-            .then(res => {
-                if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                return res.json();
-            })
-            .then(data => {
-                consecutiveErrors = 0;
-                if (connectionAlert) connectionAlert.style.display = 'none';
-                renderSyncStatus(data);
-            })
-            .catch(err => {
-                consecutiveErrors++;
-                if (consecutiveErrors >= 3 && connectionAlert) {
-                    connectionAlert.style.display = 'flex';
-                }
-                console.warn('Sync poll retry:', err);
-            });
-    }
+    const statusPoller = window.createSyncStatusPoller(data => {
+        consecutiveErrors = 0;
+        if (connectionAlert) connectionAlert.style.display = 'none';
+        renderSyncStatus(data);
+    }, () => {
+        consecutiveErrors++;
+        if (consecutiveErrors >= 3 && connectionAlert) {
+            connectionAlert.style.display = 'flex';
+        }
+    });
 
     const retryBtn = document.getElementById('syncRetryBtn');
     const retryIcon = document.getElementById('retryIcon');
@@ -1267,9 +1258,7 @@
                     consecutiveErrors = 0;
                     isFinished = false;
 
-                    if (pollInterval) clearInterval(pollInterval);
-                    pollInterval = setInterval(pollStatus, 1200);
-                    pollStatus();
+                    statusPoller.start();
                 })
                 .catch(err => {
                     console.error('Sync retry error:', err);
@@ -1285,9 +1274,7 @@
     if (btnSurveySkip) btnSurveySkip.addEventListener('click', skipSurvey);
     if (btnSurveyProgressSkip) btnSurveyProgressSkip.addEventListener('click', skipSurvey);
 
-    // Initial poll immediate, then interval 1200ms
-    pollStatus();
-    pollInterval = setInterval(pollStatus, 1200);
+    statusPoller.start();
 })();
 </script>
 {% endblock %}
