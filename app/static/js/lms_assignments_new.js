@@ -575,20 +575,11 @@ document.addEventListener('DOMContentLoaded', function () {
         if (assignment.can_submit) {
             // Check if there's already a submission
             if (assignment.submission_file) {
-                // Show only DELETE button (yellow background like LMS)
-                const deleteBtn = document.createElement('div');
-                deleteBtn.style.background = '#e6c300';
-                deleteBtn.style.color = '#fff';
-                deleteBtn.style.display = 'flex';
-                deleteBtn.style.alignItems = 'center';
-                deleteBtn.style.justifyContent = 'center';
-                deleteBtn.style.textAlign = 'center';
-                deleteBtn.style.lineHeight = '22px';
-                deleteBtn.style.padding = '11px 0px';
-                deleteBtn.style.borderRadius = '5px';
-                deleteBtn.style.cursor = 'pointer';
-                deleteBtn.style.fontSize = '12px';
-                deleteBtn.innerHTML = '<i class="fa fa-trash" style="margin-right: 8px;"></i>Delete';
+                // Show only DELETE button
+                const deleteBtn = document.createElement('button');
+                deleteBtn.type = 'button';
+                deleteBtn.className = 'assignment-delete-btn';
+                deleteBtn.innerHTML = '<i class="fa fa-trash" aria-hidden="true"></i><span>Delete</span>';
                 deleteBtn.onclick = () => showDeleteModal(assignment);
                 actionCell.appendChild(deleteBtn);
                 

@@ -53,7 +53,7 @@
 
     <!-- Custom CSS -->
     <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=24">
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/landing.css') }}?v=53">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/landing.css') }}?v=58">
 
     <!-- Scroll Animations -->
     <script>
@@ -93,26 +93,56 @@
             const revealList = revealSection.querySelector('.scroll-reveal-words');
             const revealWords = Array.from(revealList.children);
             const stickyReveal = revealSection.querySelector('.scroll-reveal-sticky');
+            const revealCue = revealSection.querySelector('.scroll-reveal-cue');
             const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
             let revealFrame = null;
             let previousProgress;
+            let cachedStepHeight = 0;
+
+            function measureWordStep() {
+                cachedStepHeight = revealWords[0] ? revealWords[0].getBoundingClientRect().height : 0;
+            }
+
+            function mapScrollProgress(rawProgress) {
+                const edgeHold = 0.08;
+                if (rawProgress <= edgeHold) return 0;
+                if (rawProgress >= 1 - edgeHold) return 1;
+                const linear = (rawProgress - edgeHold) / (1 - 2 * edgeHold);
+                const maxIndex = revealWords.length - 1;
+                const scaled = linear * maxIndex;
+                const segment = Math.min(maxIndex - 1, Math.floor(scaled));
+                const local = scaled - segment;
+                const smooth = local * local * (3 - 2 * local);
+                const eased = 0.65 * local + 0.35 * smooth;
+                return (segment + eased) / maxIndex;
+            }
 
             function updateScrollReveal() {
                 revealFrame = null;
+                if (!cachedStepHeight) measureWordStep();
                 const bounds = revealSection.getBoundingClientRect();
                 const scrollDistance = bounds.height - stickyReveal.offsetHeight;
-                const progress = reducedMotion.matches || scrollDistance <= 0
+                const rawProgress = reducedMotion.matches || scrollDistance <= 0
                     ? 0
                     : Math.max(0, Math.min(1, -bounds.top / scrollDistance));
-                if (progress === previousProgress) return;
-                previousProgress = progress;
+                if (rawProgress === previousProgress) return;
+                previousProgress = rawProgress;
 
-                const wordPosition = progress * (revealWords.length - 1);
-                revealList.style.transform = `translateY(${-100 * wordPosition / revealWords.length}%)`;
+                const mapped = mapScrollProgress(rawProgress);
+                const wordPosition = mapped * (revealWords.length - 1);
+                const translatePx = cachedStepHeight
+                    ? `${-(wordPosition * cachedStepHeight).toFixed(2)}px`
+                    : `${(-100 * wordPosition / revealWords.length).toFixed(4)}%`;
+                revealList.style.transform = `translate3d(0, ${translatePx}, 0)`;
+
                 revealWords.forEach((word, index) => {
                     const emphasis = Math.max(0, 1 - Math.abs(index - wordPosition));
-                    word.style.setProperty('--word-emphasis', `${emphasis * 100}%`);
+                    word.style.setProperty('--word-emphasis', `${(emphasis * 100).toFixed(1)}%`);
                 });
+
+                if (revealCue) {
+                    revealCue.classList.toggle('is-settled', rawProgress > 0.88);
+                }
             }
 
             function scheduleScrollReveal() {
@@ -121,9 +151,19 @@
                 }
             }
 
+            function handleRevealResize() {
+                measureWordStep();
+                previousProgress = undefined;
+                scheduleScrollReveal();
+            }
+
             window.addEventListener('scroll', scheduleScrollReveal, { passive: true });
-            window.addEventListener('resize', scheduleScrollReveal);
-            reducedMotion.addEventListener('change', scheduleScrollReveal);
+            window.addEventListener('resize', handleRevealResize, { passive: true });
+            reducedMotion.addEventListener('change', handleRevealResize);
+            if (document.fonts && document.fonts.ready) {
+                document.fonts.ready.then(handleRevealResize);
+            }
+            measureWordStep();
             updateScrollReveal();
 
             document.querySelectorAll('.feature-showcase, .mcp-demo, .survey-demo').forEach((el) => {
@@ -200,9 +240,6 @@
             <img src="{{ url_for('static', filename='logo-dark-expanded.webp') }}" alt="LMS+ Logo">
         </a>
         <nav class="landing-nav" aria-label="Main navigation">
-            <a href="https://discord.gg/DVUq7gaM3E" target="_blank" rel="noopener noreferrer" class="btn-discord"
-                aria-label="Join Discord"><span class="btn-text">Join Discord</span> <i class="fab fa-discord"
-                    style="margin-left: 0.5rem;"></i></a>
             {% if current_user.is_authenticated %}
             <a href="{{ url_for('main.dashboard') }}" class="btn-primary btn-glow"
                 aria-label="Launch the LMS+ dashboard"><span class="btn-text">Launch App</span> <i
@@ -212,6 +249,9 @@
                     class="btn-text">Launch App</span> <i class="fa-solid fa-rocket" aria-hidden="true"
                     style="margin-left: 0.5rem;"></i></a>
             {% endif %}
+            <a href="https://discord.gg/DVUq7gaM3E" target="_blank" rel="noopener noreferrer" class="btn-discord"
+                aria-label="Join Discord"><span class="btn-text">Join Discord</span> <i class="fab fa-discord"
+                    aria-hidden="true" style="margin-left: 0.5rem;"></i></a>
         </nav>
     </header>
 
@@ -222,8 +262,7 @@
                 <div class="hero-grid-overlay"></div>
                 <div class="hero-text-static"
                     style="display: flex; flex-direction: column; align-items: center;">
-                    <h1 class="hero-title">Bahria CMS &amp; LMS,<br><span style="color: #3b82f6; font-style: italic; font-weight: 500;">finally fixed.</span></h1>
-                    <p class="hero-subtitle">Skip the constant logouts. Track your attendance, assignments, and GPA from a single, instant dashboard.</p>
+                    <h1 class="hero-title"><span class="hero-title-setup">Bahria CMS &amp; LMS,</span><span class="hero-title-resolution">finally <span class="hero-title-fixed">fixed</span><span class="hero-title-dot">.</span></span></h1>
                 </div>
                 <div class="hero-cta">
                     {% if current_user.is_authenticated %}
@@ -244,13 +283,10 @@
                 </div>
 
                 
-                <aside class="hero-source" aria-labelledby="hero-source-title">
+                <aside class="hero-source" aria-label="Credential encryption and open-source repository">
                     <i class="fa-solid fa-lock hero-source-icon" aria-hidden="true"></i>
-                    <div>
-                        <h2 id="hero-source-title">Now open-source</h2>
-                        <p>CMS passwords are encrypted before storage.</p>
-                    </div>
-                    <a href="https://github.com/samiternity/lmsplus">
+                    <p class="hero-source-copy">Your CMS password is encrypted. Verify it yourself.</p>
+                    <a href="https://github.com/samiternity/lmsplus" target="_blank" rel="noopener noreferrer">
                         <i class="fa-brands fa-github" aria-hidden="true"></i>
                         View on GitHub
                     </a>
@@ -359,18 +395,19 @@
             <section class="features-section" id="features">
                 <div class="scroll-reveal-section">
                     <div class="scroll-reveal-sticky">
-                        <h2 class="section-title scroll-reveal-heading" aria-label="Never miss a deadline.">
+                        <h2 class="section-title scroll-reveal-heading" aria-label="Never miss a deadline, class, notice, or task.">
                             <span class="scroll-reveal-prefix" aria-hidden="true">Never miss a</span>
                             <span class="scroll-reveal-window" aria-hidden="true">
                                 <span class="scroll-reveal-words">
                                     <span>deadline.</span>
                                     <span>class.</span>
                                     <span>notice.</span>
+                                    <span>task.</span>
                                 </span>
                             </span>
                         </h2>
                         <a class="scroll-reveal-cue" href="#feature-cards">
-                            Scroll to see features
+                            Skip to features
                             <i class="fa-solid fa-chevron-down" aria-hidden="true"></i>
                         </a>
                     </div>
