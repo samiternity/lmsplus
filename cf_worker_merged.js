@@ -88,20 +88,28 @@ function getRefererForUrl(targetUrl) {
       const b64 = decodeURIComponent(k).replace(/-/g, '+').replace(/_/g, '/');
       const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
       const decoded = atob(b64 + pad);
-      const parts = decoded.split(',');
-      if (parts.length >= 6 && parts[5]) {
-        let ref = parts[5].trim();
-        if (!ref.startsWith('http://') && !ref.startsWith('https://')) {
-          ref = 'https://' + ref;
+      // Encrypted k= blobs contain raw binary bytes and arbitrary commas; only trust printable legacy payloads.
+      if (/^[\x20-\x7e]+$/.test(decoded)) {
+        const parts = decoded.split(',');
+        if (parts.length >= 6 && parts[5]) {
+          let ref = parts[5].trim();
+          if (ref && !/\s/.test(ref)) {
+            if (!ref.startsWith('http://') && !ref.startsWith('https://')) {
+              ref = 'https://' + ref;
+            }
+            const refUrl = new URL(ref);
+            if (refUrl.origin === LMS_ORIGIN && !refUrl.username && !refUrl.password) {
+              return refUrl.href;
+            }
+          }
         }
-        return ref;
       }
     }
   } catch (e) {}
   if (targetUrl && targetUrl.includes('LectureNotes')) {
-    return 'https://lms.bahria.edu.pk/Student/LectureNotes.php';
+    return `${LMS_ORIGIN}/Student/LectureNotes.php`;
   }
-  return 'https://lms.bahria.edu.pk/Student/Assignments.php';
+  return `${LMS_ORIGIN}/Student/Assignments.php`;
 }
 
 function buildHeaders(cookiesObj, targetUrl = null) {
@@ -147,9 +155,10 @@ const LMS_ORIGIN = 'https://lms.bahria.edu.pk';
 const CMS_ORIGIN = 'https://cms.bahria.edu.pk';
 
 class UpstreamDestinationError extends Error {
-  constructor(status = 403) {
+  constructor(status = 403, cmsRedirect = false) {
     super('Upstream destination is not allowed.');
     this.status = status;
+    this.cmsRedirect = cmsRedirect;
   }
 }
 
@@ -188,7 +197,13 @@ async function fetchUpstream(input, init, lmsOnly = false) {
     destination = checkUpstreamUrl(location, lmsOnly, url);
   } catch {
     await response.body?.cancel().catch(() => {});
-    throw new UpstreamDestinationError(502);
+    let cmsRedirect = false;
+    if (lmsOnly) {
+      try {
+        cmsRedirect = checkUpstreamUrl(location, false, url).origin === CMS_ORIGIN;
+      } catch {}
+    }
+    throw new UpstreamDestinationError(502, cmsRedirect);
   }
 
   // Forward the canonical URL so downstream clients cannot reinterpret the raw header.
@@ -1831,7 +1846,7 @@ export default {
       try {
         const target = typeof payload.u === 'string' ? payload.u : payload.u?.[0];
         const targetUrl = checkLectureUrl(target);
-        const headers = buildHeaders(payload.c);
+        const headers = buildHeaders(payload.c, targetUrl);
         const contentType = request.headers.get("Content-Type");
         if (contentType) headers["Content-Type"] = contentType;
         const contentLength = request.headers.get("Content-Length");
@@ -1844,6 +1859,18 @@ export default {
           duplex: 'half'
         }, true);
       } catch (error) {
+        if (error instanceof UpstreamDestinationError && error.cmsRedirect) {
+          return new Response(JSON.stringify({
+            success: false,
+            error: "LMS Session Expired. Please refresh your dashboard."
+          }), {
+            status: 401,
+            headers: {
+              "Content-Type": "application/json",
+              "Access-Control-Allow-Origin": "*"
+            }
+          });
+        }
         return new Response("LMS upload unavailable.", {
           status: error instanceof UpstreamDestinationError ? error.status : 502,
           headers: {"Access-Control-Allow-Origin": "*"}

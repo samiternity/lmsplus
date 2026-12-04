@@ -251,3 +251,44 @@ test('Worker rejects file tokens when its file key binding is missing', async ()
   });
   assert.equal((await fileRequest(handle, 'download', lms + '/file')).status, 401);
 });
+
+test('Worker sanitizes binary Download.php?k= Referer and maps /upload CMS redirect to 401', async () => {
+  const seenReferers = [];
+  const binaryK = Buffer.from([
+    0x01, 0x0e, 0x2c, 0x11, 0x2c, 0x12, 0x2c, 0x13, 0x2c, 0x14, 0x2c,
+    0x1d, 0xf5, 0x92, 0x4e, 0x07, 0x16, 0x14, 0x09, 0x2c, 0xff
+  ]).toString('base64url');
+  const legacyK = Buffer.from('123,2026-12-04,ass,1,file.pdf,lms.bahria.edu.pk/Student/LectureNotes.php').toString('base64url');
+
+  const handle = proxy(workerSource, request => {
+    const reqUrl = new URL(request.url);
+    if (reqUrl.pathname.endsWith('/Download.php')) {
+      seenReferers.push(new Headers(request.headers).get('Referer'));
+      return new Response('ok');
+    }
+    seenReferers.push(new Headers(request.headers).get('Referer'));
+    return new Response(null, {status: 302, headers: {Location: cms + '/'}});
+  });
+
+  const binRes = await fileRequest(handle, 'download', `${lms}/Student/Download.php?k=${binaryK}`);
+  assert.equal(binRes.status, 200);
+  const legRes = await fileRequest(handle, 'download', `${lms}/Student/Download.php?k=${legacyK}`);
+  assert.equal(legRes.status, 200);
+
+  const uploadRes = await fileRequest(
+    handle,
+    'upload',
+    `${lms}/Student/includes/studentprocess.php?s=assignmentSubmissionAdd`,
+    {method: 'POST', body: 'fixture'}
+  );
+  assert.equal(uploadRes.status, 401);
+  const uploadJson = await uploadRes.json();
+  assert.equal(uploadJson.success, false);
+  assert.match(uploadJson.error, /Session Expired/i);
+
+  assert.deepEqual(seenReferers, [
+    `${lms}/Student/Assignments.php`,
+    `${lms}/Student/LectureNotes.php`,
+    `${lms}/Student/Assignments.php`
+  ]);
+});

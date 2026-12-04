@@ -2804,6 +2804,11 @@ def generate_upload_token():
 
         from app.services.lms_scraper_service import LMSScraperService
         scraper = LMSScraperService()
+        req_data = request.get_json(silent=True) or {}
+        if req_data.get('refresh'):
+            scraper.invalidate_session_cache(account_id)
+            from app.services.lms_session_manager import LMSSessionManager
+            LMSSessionManager().clear_session(account_id)
         lms_session = scraper._create_authenticated_session(account_id)
         
         from app.utils.download_token import generate_download_token

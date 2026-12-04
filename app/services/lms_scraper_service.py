@@ -589,17 +589,19 @@ class LMSScraperService:
         Only falls back to a live test when the session is within 10 minutes of expiry.
         """
         try:
-            # Check expiry via session_manager directly (reads from disk, no current_user needed)
-            if not self.auth_service.session_manager.is_session_valid(account_id):
+            # Check LMS session expiry specifically (CMS cookie saves must not extend stale PHPSESSID)
+            if not self.auth_service.session_manager.is_lms_session_valid(account_id):
                 return None
-            
-            # Get stored cookies
+
+            # Get stored cookies and verify a live PHPSESSID is present
             cookies = self.auth_service.get_session_cookies(account_id)
-            if not cookies:
+            if not cookies or not any(k.lower() == 'phpsessid' and v for k, v in cookies.items()):
                 return None
-            
-            # Check if session is expiring soon — only then do a live test
-            session_expiring_soon = self.auth_service.session_manager.is_session_expiring_soon(account_id)
+
+            # Check if LMS session is expiring soon — only then do a live test
+            session_expiring_soon = self.auth_service.session_manager.is_session_expiring_soon(
+                account_id, cookie_type='lms'
+            )
             
             # Build the session with stored cookies
             session = requests.Session()
@@ -715,9 +717,9 @@ class LMSScraperService:
                 cookies[cookie.name] = cookie.value
             
             if cookies:
-                # Store in session manager
+                # Store in session manager (Bahria LMS PHPSESSID expires well before 2h)
                 from datetime import datetime, timedelta
-                expires_at = datetime.now() + timedelta(hours=2)  # Default 2 hour expiry
+                expires_at = datetime.now() + timedelta(minutes=25)
                 
                 # Separate CMS and LMS cookies for better management
                 cms_cookies = {k: v for k, v in cookies.items() 
