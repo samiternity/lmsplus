@@ -483,7 +483,7 @@ body.landing-page {
     font-size: 4.5rem;
     font-weight: 800;
     line-height: 1.06;
-    margin-bottom: 1.5rem;
+    margin-bottom: 0;
     letter-spacing: -0.03em;
     color: #ffffff;
     text-wrap: balance;
@@ -586,17 +586,6 @@ body.landing-page {
     -webkit-background-clip: text;
     -webkit-text-fill-color: transparent;
     display: inline-block;
-}
-
-.hero-subtitle {
-    font-size: 1.25rem;
-    color: #cbd5e1;
-    max-width: 650px;
-    margin: 0 auto;
-    line-height: 1.6;
-    font-weight: 400;
-    letter-spacing: -0.015em;
-    animation: fadeUp 0.8s cubic-bezier(0.16, 1, 0.3, 1) 0.2s both;
 }
 
 .hero-cta {
@@ -1396,9 +1385,6 @@ body.landing-page {
         font-size: 2.75rem !important;
         letter-spacing: -0.02em !important;
     }
-    .hero-subtitle {
-        font-size: 1.1rem !important;
-    }
     /* Ensure stat groups stack on narrow screens to prevent text squishing */
     .att-stats {
         flex-direction: column;
@@ -1504,10 +1490,6 @@ body.landing-page {
 @media (max-width: 36rem) {
     .landing-container {
         padding-top: 7.5rem;
-    }
-
-    .hero-subtitle {
-        display: none;
     }
 
     .hero-text-static {
