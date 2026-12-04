@@ -482,11 +482,103 @@ body.landing-page {
 .hero-title {
     font-size: 4.5rem;
     font-weight: 800;
-    line-height: 1.05;
+    line-height: 1.06;
     margin-bottom: 1.5rem;
-    letter-spacing: -0.04em;
+    letter-spacing: -0.03em;
     color: #ffffff;
+    text-wrap: balance;
     animation: fadeUp 0.8s cubic-bezier(0.16, 1, 0.3, 1) 0.1s both;
+}
+
+.hero-title-setup {
+    display: block;
+    font-size: 0.78em;
+    font-weight: 600;
+    line-height: 1.15;
+    letter-spacing: -0.025em;
+    color: #cbd5e1;
+    margin-bottom: 0.08em;
+}
+
+.hero-title-resolution {
+    display: block;
+    color: #ffffff;
+}
+
+.hero-title-fixed {
+    position: relative;
+    display: inline-block;
+    z-index: 0;
+    padding: 0 0 0 0.02em;
+}
+
+.hero-title-fixed::before {
+    content: '';
+    position: absolute;
+    left: -0.02em;
+    right: -0.01em;
+    bottom: 0.08em;
+    height: 0.24em;
+    background-color: rgba(59, 130, 246, 0.22);
+    z-index: -1;
+    transform-origin: left center;
+}
+
+.hero-title-fixed::after {
+    content: '';
+    position: absolute;
+    left: -0.02em;
+    right: -0.01em;
+    bottom: 0.06em;
+    height: max(2px, 0.04em);
+    background-color: #3b82f6;
+    transform-origin: left center;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    .hero-title-fixed::before,
+    .hero-title-fixed::after {
+        animation: fixed-rule-draw 480ms var(--ease-out-strong) 380ms backwards;
+    }
+
+    @keyframes fixed-rule-draw {
+        from {
+            opacity: 0;
+            transform: scaleX(0.08);
+        }
+        to {
+            opacity: 1;
+            transform: scaleX(1);
+        }
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .hero-title-fixed::before,
+    .hero-title-fixed::after {
+        animation: fixed-rule-fade 280ms var(--ease-out-strong) 120ms backwards;
+    }
+
+    @keyframes fixed-rule-fade {
+        from { opacity: 0; }
+        to { opacity: 1; }
+    }
+}
+
+.hero-title-dot {
+    color: #60a5fa;
+}
+
+@media (forced-colors: active) {
+    .hero-title-fixed {
+        text-decoration: underline;
+        text-underline-offset: 0.12em;
+    }
+
+    .hero-title-fixed::before,
+    .hero-title-fixed::after {
+        display: none;
+    }
 }
 
 .hero-gradient-text {
@@ -1373,17 +1465,11 @@ body.landing-page {
     color: #93c5fd;
 }
 
-.hero-source h2 {
+.hero-source .hero-source-copy {
     margin: 0;
-    color: #f8fafc;
-    font-size: 1rem;
-    line-height: 1.4;
-}
-
-.hero-source p {
-    margin: 0.125rem 0 0;
-    color: #cbd5e1;
-    font-size: 0.875rem;
+    color: #e2e8f0;
+    font-size: 0.9375rem;
+    font-weight: 500;
     line-height: 1.45;
 }
 

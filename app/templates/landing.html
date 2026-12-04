@@ -53,7 +53,7 @@
 
     <!-- Custom CSS -->
     <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=24">
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/landing.css') }}?v=53">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/landing.css') }}?v=55">
 
     <!-- Scroll Animations -->
     <script>
@@ -200,9 +200,6 @@
             <img src="{{ url_for('static', filename='logo-dark-expanded.webp') }}" alt="LMS+ Logo">
         </a>
         <nav class="landing-nav" aria-label="Main navigation">
-            <a href="https://discord.gg/DVUq7gaM3E" target="_blank" rel="noopener noreferrer" class="btn-discord"
-                aria-label="Join Discord"><span class="btn-text">Join Discord</span> <i class="fab fa-discord"
-                    style="margin-left: 0.5rem;"></i></a>
             {% if current_user.is_authenticated %}
             <a href="{{ url_for('main.dashboard') }}" class="btn-primary btn-glow"
                 aria-label="Launch the LMS+ dashboard"><span class="btn-text">Launch App</span> <i
@@ -212,6 +209,9 @@
                     class="btn-text">Launch App</span> <i class="fa-solid fa-rocket" aria-hidden="true"
                     style="margin-left: 0.5rem;"></i></a>
             {% endif %}
+            <a href="https://discord.gg/DVUq7gaM3E" target="_blank" rel="noopener noreferrer" class="btn-discord"
+                aria-label="Join Discord"><span class="btn-text">Join Discord</span> <i class="fab fa-discord"
+                    aria-hidden="true" style="margin-left: 0.5rem;"></i></a>
         </nav>
     </header>
 
@@ -222,7 +222,7 @@
                 <div class="hero-grid-overlay"></div>
                 <div class="hero-text-static"
                     style="display: flex; flex-direction: column; align-items: center;">
-                    <h1 class="hero-title">Bahria CMS &amp; LMS,<br><span style="color: #3b82f6; font-style: italic; font-weight: 500;">finally fixed.</span></h1>
+                    <h1 class="hero-title"><span class="hero-title-setup">Bahria CMS &amp; LMS,</span><span class="hero-title-resolution">finally <span class="hero-title-fixed">fixed</span><span class="hero-title-dot">.</span></span></h1>
                     <p class="hero-subtitle">Skip the constant logouts. Track your attendance, assignments, and GPA from a single, instant dashboard.</p>
                 </div>
                 <div class="hero-cta">
@@ -244,13 +244,10 @@
                 </div>
 
                 
-                <aside class="hero-source" aria-labelledby="hero-source-title">
+                <aside class="hero-source" aria-label="Credential encryption and open-source repository">
                     <i class="fa-solid fa-lock hero-source-icon" aria-hidden="true"></i>
-                    <div>
-                        <h2 id="hero-source-title">Now open-source</h2>
-                        <p>CMS passwords are encrypted before storage.</p>
-                    </div>
-                    <a href="https://github.com/samiternity/lmsplus">
+                    <p class="hero-source-copy">Your CMS password is encrypted. Verify it yourself.</p>
+                    <a href="https://github.com/samiternity/lmsplus" target="_blank" rel="noopener noreferrer">
                         <i class="fa-brands fa-github" aria-hidden="true"></i>
                         View on GitHub
                     </a>
