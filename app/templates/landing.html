@@ -53,7 +53,7 @@
 
     <!-- Custom CSS -->
     <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=24">
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/landing.css') }}?v=55">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/landing.css') }}?v=56">
 
     <!-- Scroll Animations -->
     <script>
@@ -93,26 +93,56 @@
             const revealList = revealSection.querySelector('.scroll-reveal-words');
             const revealWords = Array.from(revealList.children);
             const stickyReveal = revealSection.querySelector('.scroll-reveal-sticky');
+            const revealCue = revealSection.querySelector('.scroll-reveal-cue');
             const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
             let revealFrame = null;
             let previousProgress;
+            let cachedStepHeight = 0;
+
+            function measureWordStep() {
+                cachedStepHeight = revealWords[0] ? revealWords[0].getBoundingClientRect().height : 0;
+            }
+
+            function mapScrollProgress(rawProgress) {
+                const edgeHold = 0.08;
+                if (rawProgress <= edgeHold) return 0;
+                if (rawProgress >= 1 - edgeHold) return 1;
+                const linear = (rawProgress - edgeHold) / (1 - 2 * edgeHold);
+                const maxIndex = revealWords.length - 1;
+                const scaled = linear * maxIndex;
+                const segment = Math.min(maxIndex - 1, Math.floor(scaled));
+                const local = scaled - segment;
+                const smooth = local * local * (3 - 2 * local);
+                const eased = 0.65 * local + 0.35 * smooth;
+                return (segment + eased) / maxIndex;
+            }
 
             function updateScrollReveal() {
                 revealFrame = null;
+                if (!cachedStepHeight) measureWordStep();
                 const bounds = revealSection.getBoundingClientRect();
                 const scrollDistance = bounds.height - stickyReveal.offsetHeight;
-                const progress = reducedMotion.matches || scrollDistance <= 0
+                const rawProgress = reducedMotion.matches || scrollDistance <= 0
                     ? 0
                     : Math.max(0, Math.min(1, -bounds.top / scrollDistance));
-                if (progress === previousProgress) return;
-                previousProgress = progress;
+                if (rawProgress === previousProgress) return;
+                previousProgress = rawProgress;
 
-                const wordPosition = progress * (revealWords.length - 1);
-                revealList.style.transform = `translateY(${-100 * wordPosition / revealWords.length}%)`;
+                const mapped = mapScrollProgress(rawProgress);
+                const wordPosition = mapped * (revealWords.length - 1);
+                const translatePx = cachedStepHeight
+                    ? `${-(wordPosition * cachedStepHeight).toFixed(2)}px`
+                    : `${(-100 * wordPosition / revealWords.length).toFixed(4)}%`;
+                revealList.style.transform = `translate3d(0, ${translatePx}, 0)`;
+
                 revealWords.forEach((word, index) => {
                     const emphasis = Math.max(0, 1 - Math.abs(index - wordPosition));
-                    word.style.setProperty('--word-emphasis', `${emphasis * 100}%`);
+                    word.style.setProperty('--word-emphasis', `${(emphasis * 100).toFixed(1)}%`);
                 });
+
+                if (revealCue) {
+                    revealCue.classList.toggle('is-settled', rawProgress > 0.88);
+                }
             }
 
             function scheduleScrollReveal() {
@@ -121,9 +151,19 @@
                 }
             }
 
+            function handleRevealResize() {
+                measureWordStep();
+                previousProgress = undefined;
+                scheduleScrollReveal();
+            }
+
             window.addEventListener('scroll', scheduleScrollReveal, { passive: true });
-            window.addEventListener('resize', scheduleScrollReveal);
-            reducedMotion.addEventListener('change', scheduleScrollReveal);
+            window.addEventListener('resize', handleRevealResize, { passive: true });
+            reducedMotion.addEventListener('change', handleRevealResize);
+            if (document.fonts && document.fonts.ready) {
+                document.fonts.ready.then(handleRevealResize);
+            }
+            measureWordStep();
             updateScrollReveal();
 
             document.querySelectorAll('.feature-showcase, .mcp-demo, .survey-demo').forEach((el) => {
@@ -356,18 +396,19 @@
             <section class="features-section" id="features">
                 <div class="scroll-reveal-section">
                     <div class="scroll-reveal-sticky">
-                        <h2 class="section-title scroll-reveal-heading" aria-label="Never miss a deadline.">
+                        <h2 class="section-title scroll-reveal-heading" aria-label="Never miss a deadline, class, notice, or task.">
                             <span class="scroll-reveal-prefix" aria-hidden="true">Never miss a</span>
                             <span class="scroll-reveal-window" aria-hidden="true">
                                 <span class="scroll-reveal-words">
                                     <span>deadline.</span>
                                     <span>class.</span>
                                     <span>notice.</span>
+                                    <span>task.</span>
                                 </span>
                             </span>
                         </h2>
                         <a class="scroll-reveal-cue" href="#feature-cards">
-                            Scroll to see features
+                            Skip to features
                             <i class="fa-solid fa-chevron-down" aria-hidden="true"></i>
                         </a>
                     </div>
