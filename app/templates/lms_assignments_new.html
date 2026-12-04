@@ -642,7 +642,8 @@
         min-width: 116px;
     }
 
-    #assignmentsContainer .assignment-submit-btn {
+    #assignmentsContainer .assignment-submit-btn,
+    #assignmentsContainer .assignment-delete-btn {
         display: inline-flex;
         align-items: center;
         justify-content: center;
@@ -653,25 +654,86 @@
         padding: 0.625rem 0.875rem;
         border: 1px solid transparent;
         border-radius: 6px;
-        background: #198754;
-        color: #fff;
         font: inherit;
         font-size: 0.8125rem;
         font-weight: 600;
         line-height: 1.25;
         white-space: nowrap;
         cursor: pointer;
+        transition: background-color 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out, transform 150ms ease-out;
+    }
+
+    #assignmentsContainer .assignment-submit-btn {
+        background: #198754;
+        color: #fff;
+    }
+
+    #assignmentsContainer .assignment-delete-btn {
+        background: rgba(220, 38, 38, 0.08);
+        border-color: rgba(220, 38, 38, 0.24);
+        color: #b91c1c;
+    }
+
+    #assignmentsContainer .assignment-delete-btn i {
+        color: #dc2626;
+    }
+
+    [data-theme="dark"] #assignmentsContainer .assignment-delete-btn {
+        background: rgba(239, 68, 68, 0.12);
+        border-color: rgba(248, 113, 113, 0.28);
+        color: #fca5a5;
+    }
+
+    [data-theme="dark"] #assignmentsContainer .assignment-delete-btn i {
+        color: #f87171;
     }
 
     @media (hover: hover) {
         #assignmentsContainer .assignment-submit-btn:hover {
             background: #157347;
         }
+
+        #assignmentsContainer .assignment-delete-btn:hover {
+            background: rgba(220, 38, 38, 0.14);
+            border-color: rgba(220, 38, 38, 0.38);
+            color: #991b1b;
+        }
+
+        [data-theme="dark"] #assignmentsContainer .assignment-delete-btn:hover {
+            background: rgba(239, 68, 68, 0.2);
+            border-color: rgba(248, 113, 113, 0.42);
+            color: #fecaca;
+        }
     }
 
-    #assignmentsContainer .assignment-submit-btn:focus-visible {
+    #assignmentsContainer .assignment-submit-btn:active,
+    #assignmentsContainer .assignment-delete-btn:active {
+        transform: scale(0.98);
+    }
+
+    #assignmentsContainer .assignment-submit-btn:focus-visible,
+    #assignmentsContainer .assignment-delete-btn:focus-visible {
         outline: 2px solid var(--text-primary);
         outline-offset: 3px;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+        #assignmentsContainer .assignment-submit-btn,
+        #assignmentsContainer .assignment-delete-btn {
+            transition: none;
+        }
+
+        #assignmentsContainer .assignment-submit-btn:active,
+        #assignmentsContainer .assignment-delete-btn:active {
+            transform: none;
+        }
+    }
+
+    @media (forced-colors: active) {
+        #assignmentsContainer .assignment-submit-btn,
+        #assignmentsContainer .assignment-delete-btn {
+            border-color: ButtonText;
+        }
     }
 
     #assignmentsContainer .card-body {
@@ -853,7 +915,7 @@
     const GROUPS_ENABLED = {{ 'false' if config.get('IS_PRODUCTION', False) else 'true' }};
     const IS_PRODUCTION = {{ 'true' if config.get('IS_PRODUCTION', False) else 'false' }};
 </script>
-<script src="{{ url_for('static', filename='js/lms_assignments_new.js') }}?v=2"></script>
+<script src="{{ url_for('static', filename='js/lms_assignments_new.js') }}?v=3"></script>
 <script>
     let currentAttempt = 1;
     const maxAttempts = 3;
