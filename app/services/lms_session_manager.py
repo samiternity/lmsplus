@@ -63,66 +63,57 @@ class LMSSessionManager:
             elif not self._validate_session_data(existing_data):
                 existing_data = None
             
+            now = datetime.now()
+            cms_cookies, lms_cookies = self._split_session_cookies(cookies)
+
             # Prepare session data
             if existing_data and session_type != 'combined':
-                # Merge with existing cookies
+                # Merge with existing cookies without letting CMS saves extend stale LMS expiry
                 session_data = existing_data.copy()
-                
-                # Update cookies based on session type
+
                 if session_type == 'cms':
-                    # Separate CMS and LMS cookies
-                    cms_cookies = {k: v for k, v in cookies.items() 
-                                 if any(domain in k.lower() for domain in ['cms', 'bahria']) or 
-                                    k.lower() in ['asp.net_sessionid', 'viewstate', '__viewstate']}
                     session_data['cms_cookies'] = cms_cookies
-                    
-                    # Keep existing LMS cookies if they exist
-                    if 'lms_cookies' not in session_data:
+                    prev_lms_cookies = existing_data.get('lms_cookies') or {}
+                    prev_lms_exp = self._get_lms_expiry(existing_data)
+                    if prev_lms_cookies and prev_lms_exp and now <= prev_lms_exp:
+                        session_data['lms_cookies'] = prev_lms_cookies
+                        session_data['lms_expires_at'] = prev_lms_exp.isoformat()
+                    else:
                         session_data['lms_cookies'] = {}
-                        
+                        session_data.pop('lms_expires_at', None)
+
                 elif session_type == 'lms':
-                    # Separate LMS cookies
-                    lms_cookies = {k: v for k, v in cookies.items() 
-                                 if any(domain in k.lower() for domain in ['lms']) or 
-                                    k.lower() in ['phpsessid', 'lms_session']}
                     session_data['lms_cookies'] = lms_cookies
-                    
-                    # Keep existing CMS cookies if they exist
                     if 'cms_cookies' not in session_data:
                         session_data['cms_cookies'] = {}
-                
-                # Merge all cookies for backward compatibility
+                    if lms_cookies:
+                        session_data['lms_expires_at'] = expires_at.isoformat()
+                    else:
+                        session_data.pop('lms_expires_at', None)
+
                 all_cookies = {}
                 all_cookies.update(session_data.get('cms_cookies', {}))
                 all_cookies.update(session_data.get('lms_cookies', {}))
                 session_data['cookies'] = all_cookies
-                
+
             else:
                 # Create new session data
                 session_data = {
                     'account_id': account_id,
                     'cookies': cookies,
-                    'created_at': datetime.now().isoformat(),
+                    'created_at': now.isoformat(),
                     'expires_at': expires_at.isoformat(),
-                    'last_accessed': datetime.now().isoformat(),
-                    'session_type': session_type
+                    'last_accessed': now.isoformat(),
+                    'session_type': session_type,
+                    'cms_cookies': cms_cookies,
+                    'lms_cookies': lms_cookies,
                 }
-                
-                # Separate CMS and LMS cookies for better management
-                cms_cookies = {k: v for k, v in cookies.items() 
-                             if any(domain in k.lower() for domain in ['cms', 'bahria']) or 
-                                k.lower() in ['asp.net_sessionid', 'viewstate', '__viewstate']}
-                lms_cookies = {k: v for k, v in cookies.items() 
-                             if any(domain in k.lower() for domain in ['lms']) or 
-                                k.lower() in ['phpsessid', 'lms_session']}
-                
-                # Store both separated and combined cookies
-                session_data['cms_cookies'] = cms_cookies
-                session_data['lms_cookies'] = lms_cookies
-            
+                if lms_cookies and session_type in ('lms', 'combined'):
+                    session_data['lms_expires_at'] = expires_at.isoformat()
+
             # Update timestamps
             session_data['expires_at'] = expires_at.isoformat()
-            session_data['last_accessed'] = datetime.now().isoformat()
+            session_data['last_accessed'] = now.isoformat()
             
             # Store session data securely
             with open(session_data_path, 'wb') as f:
@@ -254,6 +245,71 @@ class LMSSessionManager:
             
         except Exception as e:
             logger.error(f"Error checking session validity for account {account_id}: {e}")
+            return False
+
+    def _split_session_cookies(self, cookies: Dict[str, str]):
+        """Split a flat cookie dictionary into CMS and LMS cookie dicts."""
+        cms_cookies = {
+            k: v for k, v in cookies.items()
+            if any(domain in k.lower() for domain in ['cms', 'bahria'])
+            or k.lower() in ['asp.net_sessionid', 'viewstate', '__viewstate']
+        }
+        lms_cookies = {
+            k: v for k, v in cookies.items()
+            if any(domain in k.lower() for domain in ['lms'])
+            or k.lower() in ['phpsessid', 'lms_session']
+        }
+        return cms_cookies, lms_cookies
+
+    def _get_lms_expiry(self, session_data: Dict[str, Any]) -> Optional[datetime]:
+        """Return LMS cookie expiry independently of CMS expiry."""
+        try:
+            lms_exp = session_data.get('lms_expires_at')
+            if lms_exp:
+                return datetime.fromisoformat(lms_exp)
+            # Legacy records before lms_expires_at: cap trust window at 25m from creation
+            # so a later CMS save cannot silently extend an old PHPSESSID.
+            created_at = datetime.fromisoformat(session_data['created_at'])
+            expires_at = datetime.fromisoformat(session_data['expires_at'])
+            return min(expires_at, created_at + timedelta(minutes=25))
+        except (ValueError, TypeError, KeyError):
+            return None
+
+    def _load_raw_session_data(self, account_id: str) -> Optional[Dict[str, Any]]:
+        """Load raw session data from Firestore or local pickle cache."""
+        session_data = self._load_from_firestore(account_id)
+        session_data_path = self._get_session_data_path(account_id)
+        if not session_data:
+            if not os.path.exists(session_data_path):
+                return None
+            with open(session_data_path, 'rb') as f:
+                session_data = pickle.load(f)
+        if not self._validate_session_data(session_data):
+            return None
+        return session_data
+
+    def is_lms_session_valid(self, account_id: str, require_phpsessid: bool = True) -> bool:
+        """Check whether stored LMS cookies (e.g. PHPSESSID) exist and are not expired."""
+        try:
+            session_data = self._load_raw_session_data(account_id)
+            if not session_data:
+                return False
+
+            lms_cookies = session_data.get('lms_cookies') or {}
+            if not lms_cookies:
+                return False
+
+            if require_phpsessid:
+                has_php = any(k.lower() == 'phpsessid' and v for k, v in lms_cookies.items())
+                if not has_php:
+                    return False
+
+            lms_expires_at = self._get_lms_expiry(session_data)
+            if not lms_expires_at:
+                return False
+            return datetime.now() <= lms_expires_at
+        except Exception as e:
+            logger.error(f"Error checking LMS session validity for account {account_id}: {e}")
             return False
     
     def refresh_session_with_backoff(self, account_id: str, max_retries: int = 3, 
@@ -499,13 +555,22 @@ class LMSSessionManager:
             else:
                 status = 'active'
             
+            lms_expires_at = self._get_lms_expiry(session_data)
+            lms_time_remaining = (
+                (lms_expires_at - now).total_seconds()
+                if lms_expires_at and lms_expires_at > now
+                else 0
+            )
+
             return {
                 'account_id': session_data['account_id'],
                 'created_at': created_at,
                 'expires_at': expires_at,
+                'lms_expires_at': lms_expires_at,
                 'last_accessed': last_accessed,
                 'is_valid': time_remaining > 0,
                 'time_remaining': time_remaining,
+                'lms_time_remaining': lms_time_remaining,
                 'cookie_count': len(session_data.get('cookies', {})),
                 'cms_cookie_count': len(session_data.get('cms_cookies', {})),
                 'lms_cookie_count': len(session_data.get('lms_cookies', {})),
@@ -517,13 +582,15 @@ class LMSSessionManager:
             logger.error(f"Error getting session info for account {account_id}: {e}", exc_info=True)
             return None
     
-    def is_session_expiring_soon(self, account_id: str, threshold_seconds: int = 300) -> bool:
+    def is_session_expiring_soon(self, account_id: str, threshold_seconds: int = 300,
+                                 cookie_type: str = 'all') -> bool:
         """
         Check if session is expiring soon (within threshold).
         
         Args:
             account_id: Account ID
             threshold_seconds: Time threshold in seconds (default 5 minutes)
+            cookie_type: 'all' (overall expiry) or 'lms' (LMS cookie expiry)
             
         Returns:
             True if session is expiring soon, False otherwise
@@ -532,8 +599,9 @@ class LMSSessionManager:
             session_info = self.get_session_info(account_id)
             if not session_info:
                 return False
-            
-            return 0 < session_info['time_remaining'] <= threshold_seconds
+
+            remaining_key = 'lms_time_remaining' if cookie_type == 'lms' else 'time_remaining'
+            return 0 < session_info[remaining_key] <= threshold_seconds
             
         except Exception as e:
             logger.error(f"Error checking session expiry for account {account_id}: {e}")

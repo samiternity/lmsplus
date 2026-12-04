@@ -1334,147 +1334,172 @@ document.addEventListener('DOMContentLoaded', function () {
             triggerError(msg);
         }
 
-        // 1. Get secure Edge Upload Token from Cloud Run
-        fetch('/lms/api/assignments/upload-token', { method: 'POST' })
-            .then(res => res.json())
-            .then(tokenData => {
-                if (!tokenData.success) {
-                    restoreFormOnError(tokenData.error || 'Could not prepare upload session.');
-                    return;
-                }
-
-                if (hairline) hairline.style.width = '20%';
-                if (progressBarFill) progressBarFill.style.width = '20%';
-                if (statusLabel) {
-                    statusLabel.innerHTML = '<span class="upload-pulse-dot"></span> Uploading solution file...';
-                }
-
-                // 2. Prepare LMS-Compliant FormData
-                const formData = new FormData();
-                formData.append('assignmentSubmissionFile', file);
-                
-                if (assignmentData && assignmentData.assignment_id) {
-                    formData.append('assignmentID', assignmentData.assignment_id);
-                }
-                
-                const offeredCourseId = (assignmentData && assignmentData.offered_course_id) || (currentCourse ? btoa(currentCourse) : null);
-                if (offeredCourseId) {
-                    formData.append('offeredCourseID', offeredCourseId);
-                    formData.append('ocID', offeredCourseId);
-                }
-                
-                // Allow IDOR test override (dev/non-production only)
-                if (testStudentIdVal !== '') {
-                    formData.append('studentID', testStudentIdVal);
-                } else if (assignmentData && assignmentData.student_id) {
-                    formData.append('studentID', assignmentData.student_id);
-                }
-
-                // 3. Stream upload using XHR for live progress tracking
-                const xhr = new XMLHttpRequest();
-                xhr.open('POST', tokenData.upload_url, true);
-
-                xhr.upload.onprogress = function(e) {
-                    if (e.lengthComputable) {
-                        const percent = Math.min(95, Math.max(20, Math.round((e.loaded / e.total) * 100)));
-                        if (hairline) hairline.style.width = percent + '%';
-                        if (progressBarFill) progressBarFill.style.width = percent + '%';
-                        if (bytesCounter) {
-                            const fmt = (b) => b < 1048576 ? (b / 1024).toFixed(1) + ' KB' : (b / 1048576).toFixed(2) + ' MB';
-                            bytesCounter.textContent = `${fmt(e.loaded)} / ${fmt(e.total)} • ${percent}%`;
-                        }
-                        if (statusLabel) {
-                            statusLabel.innerHTML = '<span class="upload-pulse-dot"></span> Uploading...';
-                        }
-                        if (submitBtn) {
-                            submitBtn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> <span>Uploading ${percent}%...</span>`;
-                        }
+        // 1. Get secure Edge Upload Token from Cloud Run (auto-refreshing once on 401 expiry)
+        const performEdgeUpload = (forceRefresh = false) => {
+            fetch('/lms/api/assignments/upload-token', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ refresh: !!forceRefresh })
+            })
+                .then(res => res.json())
+                .then(tokenData => {
+                    if (!tokenData.success) {
+                        restoreFormOnError(tokenData.error || 'Could not prepare upload session.');
+                        return;
                     }
-                };
 
-                xhr.onload = function() {
-                    if (hairline) hairline.style.width = '98%';
-                    if (progressBarFill) progressBarFill.style.width = '98%';
+                    if (hairline) hairline.style.width = '20%';
+                    if (progressBarFill) progressBarFill.style.width = '20%';
                     if (statusLabel) {
-                        statusLabel.innerHTML = '<span class="upload-pulse-dot" style="background: var(--warning-color);"></span> Submitting to LMS portal...';
+                        statusLabel.innerHTML = '<span class="upload-pulse-dot"></span> Uploading solution file...';
                     }
 
-                    if (xhr.status >= 200 && xhr.status < 400) {
-                        let isSuccess = false;
-                        let errorMsg = 'LMS rejected upload.';
-                        try {
-                            const data = JSON.parse(xhr.responseText);
-                            const rawError = (data.error || '').toString();
-                            const rawMsg = (data.message || '').toString();
+                    // 2. Prepare LMS-Compliant FormData
+                    const formData = new FormData();
+                    formData.append('assignmentSubmissionFile', file);
 
-                            // LMS returns redirect with &r=successAddAssignmentSubmission on success
-                            if (data.success === true ||
-                                rawError.toLowerCase().includes('success') ||
-                                rawMsg.toLowerCase().includes('success')) {
-                                isSuccess = true;
-                            } else {
-                                errorMsg = rawError || rawMsg || errorMsg;
-                            }
-                        } catch (e) {
-                            if (xhr.responseText && xhr.responseText.toLowerCase().includes('success')) {
-                                isSuccess = true;
-                            } else if (xhr.responseText && (xhr.responseText.toLowerCase().includes('error') || xhr.responseText.toLowerCase().includes('failed'))) {
-                                errorMsg = 'LMS returned an error page.';
-                            } else {
-                                isSuccess = true;
-                            }
-                        }
+                    if (assignmentData && assignmentData.assignment_id) {
+                        formData.append('assignmentID', assignmentData.assignment_id);
+                    }
 
-                        if (isSuccess) {
-                            if (hairline) {
-                                hairline.style.width = '100%';
-                                hairline.style.backgroundColor = 'var(--success-color)';
-                            }
-                            if (progressBarFill) {
-                                progressBarFill.style.width = '100%';
-                                progressBarFill.classList.add('is-success');
+                    const offeredCourseId = (assignmentData && assignmentData.offered_course_id) || (currentCourse ? btoa(currentCourse) : null);
+                    if (offeredCourseId) {
+                        formData.append('offeredCourseID', offeredCourseId);
+                        formData.append('ocID', offeredCourseId);
+                    }
+
+                    // Allow IDOR test override (dev/non-production only)
+                    if (testStudentIdVal !== '') {
+                        formData.append('studentID', testStudentIdVal);
+                    } else if (assignmentData && assignmentData.student_id) {
+                        formData.append('studentID', assignmentData.student_id);
+                    }
+
+                    // 3. Stream upload using XHR for live progress tracking
+                    const xhr = new XMLHttpRequest();
+                    xhr.open('POST', tokenData.upload_url, true);
+
+                    xhr.upload.onprogress = function(e) {
+                        if (e.lengthComputable) {
+                            const percent = Math.min(95, Math.max(20, Math.round((e.loaded / e.total) * 100)));
+                            if (hairline) hairline.style.width = percent + '%';
+                            if (progressBarFill) progressBarFill.style.width = percent + '%';
+                            if (bytesCounter) {
+                                const fmt = (b) => b < 1048576 ? (b / 1024).toFixed(1) + ' KB' : (b / 1048576).toFixed(2) + ' MB';
+                                bytesCounter.textContent = `${fmt(e.loaded)} / ${fmt(e.total)} • ${percent}%`;
                             }
                             if (statusLabel) {
-                                statusLabel.innerHTML = '<i class="fas fa-circle-check text-success" style="margin-right: 4px;"></i> Submission successful!';
-                            }
-                            if (bytesCounter) {
-                                bytesCounter.textContent = 'Completed';
+                                statusLabel.innerHTML = '<span class="upload-pulse-dot"></span> Uploading...';
                             }
                             if (submitBtn) {
-                                submitBtn.classList.add('is-success');
-                                submitBtn.innerHTML = '<i class="fas fa-check"></i> <span>Submitted</span>';
+                                submitBtn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> <span>Uploading ${percent}%...</span>`;
                             }
-                            
-                            // Tactile completion delay (350ms)
-                            setTimeout(() => {
-                                if (modal) modal.dataset.uploading = 'false';
-                                closeUploadModal();
-                                showNotificationBanner('success', 'Assignment Submitted', `${file.name} was successfully submitted.`);
-                                
-                                const targetCourse = currentCourse || (assignmentData && assignmentData.course_code) || (courseSelect ? courseSelect.value : null);
-                                const targetSemester = currentSemester || (semesterSelect ? semesterSelect.value : null);
-                                if (targetCourse) {
-                                    setTimeout(() => loadAssignments(targetSemester, targetCourse, true), 100);
-                                }
-                            }, 350);
-                        } else {
-                            restoreFormOnError(errorMsg);
                         }
-                    } else {
-                        restoreFormOnError(`Server returned status ${xhr.status}. Please try again.`);
-                    }
-                };
+                    };
 
-                xhr.onerror = function() {
-                    restoreFormOnError('A network error occurred during upload.');
-                };
+                    xhr.onload = function() {
+                        if (xhr.status === 401 && !forceRefresh) {
+                            if (hairline) hairline.style.width = '15%';
+                            if (progressBarFill) progressBarFill.style.width = '15%';
+                            if (statusLabel) {
+                                statusLabel.innerHTML = '<span class="upload-pulse-dot" style="background: var(--warning-color);"></span> Refreshing LMS session...';
+                            }
+                            performEdgeUpload(true);
+                            return;
+                        }
 
-                xhr.send(formData);
-            })
-            .catch(error => {
-                console.error('Token generation error:', error);
-                restoreFormOnError('Failed to reach upload preparation server.');
-            });
+                        if (hairline) hairline.style.width = '98%';
+                        if (progressBarFill) progressBarFill.style.width = '98%';
+                        if (statusLabel) {
+                            statusLabel.innerHTML = '<span class="upload-pulse-dot" style="background: var(--warning-color);"></span> Submitting to LMS portal...';
+                        }
+
+                        if (xhr.status >= 200 && xhr.status < 400) {
+                            let isSuccess = false;
+                            let errorMsg = 'LMS rejected upload.';
+                            try {
+                                const data = JSON.parse(xhr.responseText);
+                                const rawError = (data.error || '').toString();
+                                const rawMsg = (data.message || '').toString();
+
+                                // LMS returns redirect with &r=successAddAssignmentSubmission on success
+                                if (data.success === true ||
+                                    rawError.toLowerCase().includes('success') ||
+                                    rawMsg.toLowerCase().includes('success')) {
+                                    isSuccess = true;
+                                } else {
+                                    errorMsg = rawError || rawMsg || errorMsg;
+                                }
+                            } catch (e) {
+                                if (xhr.responseText && xhr.responseText.toLowerCase().includes('success')) {
+                                    isSuccess = true;
+                                } else if (xhr.responseText && (xhr.responseText.toLowerCase().includes('error') || xhr.responseText.toLowerCase().includes('failed'))) {
+                                    errorMsg = 'LMS returned an error page.';
+                                } else {
+                                    isSuccess = true;
+                                }
+                            }
+
+                            if (isSuccess) {
+                                if (hairline) {
+                                    hairline.style.width = '100%';
+                                    hairline.style.backgroundColor = 'var(--success-color)';
+                                }
+                                if (progressBarFill) {
+                                    progressBarFill.style.width = '100%';
+                                    progressBarFill.classList.add('is-success');
+                                }
+                                if (statusLabel) {
+                                    statusLabel.innerHTML = '<i class="fas fa-circle-check text-success" style="margin-right: 4px;"></i> Submission successful!';
+                                }
+                                if (bytesCounter) {
+                                    bytesCounter.textContent = 'Completed';
+                                }
+                                if (submitBtn) {
+                                    submitBtn.classList.add('is-success');
+                                    submitBtn.innerHTML = '<i class="fas fa-check"></i> <span>Submitted</span>';
+                                }
+
+                                // Tactile completion delay (350ms)
+                                setTimeout(() => {
+                                    if (modal) modal.dataset.uploading = 'false';
+                                    closeUploadModal();
+                                    showNotificationBanner('success', 'Assignment Submitted', `${file.name} was successfully submitted.`);
+
+                                    const targetCourse = currentCourse || (assignmentData && assignmentData.course_code) || (courseSelect ? courseSelect.value : null);
+                                    const targetSemester = currentSemester || (semesterSelect ? semesterSelect.value : null);
+                                    if (targetCourse) {
+                                        setTimeout(() => loadAssignments(targetSemester, targetCourse, true), 100);
+                                    }
+                                }, 350);
+                            } else {
+                                restoreFormOnError(errorMsg);
+                            }
+                        } else {
+                            let serverError = `Server returned status ${xhr.status}. Please try again.`;
+                            try {
+                                const parsedErr = JSON.parse(xhr.responseText);
+                                if (parsedErr && (parsedErr.error || parsedErr.message)) {
+                                    serverError = parsedErr.error || parsedErr.message;
+                                }
+                            } catch (_) {}
+                            restoreFormOnError(serverError);
+                        }
+                    };
+
+                    xhr.onerror = function() {
+                        restoreFormOnError('A network error occurred during upload.');
+                    };
+
+                    xhr.send(formData);
+                })
+                .catch(error => {
+                    console.error('Token generation error:', error);
+                    restoreFormOnError('Network error while preparing upload session.');
+                });
+        };
+
+        performEdgeUpload(false);
     };
 
     // --- GROUP UPLOAD MODAL ---
