@@ -3097,8 +3097,6 @@ body.landing-page {
 .mcp-demo {
     min-width: 0;
     margin: 0;
-    background: #0c1424;
-    border-color: #2c4163;
     color: #e2e8f0;
 }
 
@@ -3109,8 +3107,8 @@ body.landing-page {
     justify-content: space-between;
     gap: 0.25rem 1rem;
     padding: 0.875rem clamp(1rem, 3vw, 1.5rem);
-    border-bottom: 1px solid #2c4163;
-    background: #111d33;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    background: rgba(15, 23, 42, 0.45);
     color: #afc1df;
     font-size: 0.75rem;
 }
@@ -3136,7 +3134,7 @@ body.landing-page {
     justify-self: end;
     padding: 0.75rem 1rem;
     border-radius: 14px 14px 4px 14px;
-    background: #1c3f78;
+    background: rgba(30, 64, 175, 0.42);
     color: #eff6ff;
 }
 
@@ -3158,9 +3156,9 @@ body.landing-page {
     flex-wrap: wrap;
     gap: 0.25rem 0.75rem;
     padding: 0.625rem 0.75rem;
-    border: 1px solid #2b466a;
+    border: 1px solid rgba(255, 255, 255, 0.06);
     border-radius: 10px;
-    background: #101e35;
+    background: rgba(15, 23, 42, 0.6);
     font-size: 0.75rem;
 }
 
@@ -3196,9 +3194,9 @@ body.landing-page {
     gap: 0.625rem;
     margin-top: 0.75rem;
     padding: 0.5rem 0.875rem 0.5rem 0.625rem;
-    border: 1px solid #2b466a;
+    border: 1px solid rgba(255, 255, 255, 0.06);
     border-radius: 12px;
-    background: #111d33;
+    background: rgba(15, 23, 42, 0.6);
 }
 
 .mcp-demo-file i {
