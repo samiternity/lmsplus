@@ -552,7 +552,11 @@ class EnhancedCMSScraper(BahriaCMSScraper):
                         break  # Session/auth error on this tier, advance to next tier
 
                     is_error_json = resp.text.strip().startswith('{') and ('"error"' in resp.text or '"error_code"' in resp.text)
-                    is_dashboard_title = bool(re.search(r'<title>[^<]*Dashboard', resp.text, re.I))
+                    is_dashboard_title = (
+                        bool(re.search(r'<title>[^<]*Dashboard', resp.text, re.I))
+                        or 'BodyPH_divAttendanceSummaryChart' in resp.text
+                        or 'renderAttendanceSemester' in resp.text
+                    )
 
                     if resp.status_code == 200 and 'tbEnrollment' not in resp.text and not is_error_json and not is_dashboard_title:
                         proxy_cookies = resp.headers.get('X-Proxy-Set-Cookie')
@@ -717,157 +721,6 @@ class EnhancedCMSScraper(BahriaCMSScraper):
             
         except Exception as e:
             print(f"Error scraping profile: {e}")
-            import traceback
-            traceback.print_exc()
-            return None
-    
-    def parse_profile(self, soup):
-        """Parse profile information from the HTML"""
-        try:
-            profile_data = {
-                'scraped_at': datetime.now().isoformat()
-            }
-            
-            # Map ALL profile fields from the CMS profile page
-            # Keys will be matched against lowercase, stripped labels (no colons)
-            field_mapping = {
-                # Basic Information
-                'enrollment': 'enrollment',
-                'registration no.': 'registration_no',
-                'registration no': 'registration_no',
-                'name': 'name',
-                'student name': 'name',
-                'father name': 'father_name',
-                "father's name": 'father_name',
-                
-                # Academic Information
-                'program': 'program',
-                'degree duration': 'degree_duration',
-                'intake semester': 'intake_semester',
-                'max semester': 'max_semester',
-                
-                # Contact Information
-                'mobile no.': 'mobile_no',
-                'mobile no': 'mobile_no',
-                'phone no.': 'phone_no',
-                'phone no': 'phone_no',
-                'personal email': 'personal_email',
-                'university email': 'university_email',
-                
-                # Address Information
-                'current address': 'current_address',
-                'permanent address': 'permanent_address',
-                
-                # Additional fields (if they exist)
-                'cnic': 'cnic',
-                'date of birth': 'date_of_birth',
-                'gender': 'gender',
-                'blood group': 'blood_group',
-                'religion': 'religion',
-                'nationality': 'nationality',
-                'domicile': 'domicile',
-                'campus': 'campus',
-                'department': 'department',
-                'batch': 'batch',
-                'section': 'section',
-                'advisor': 'advisor',
-                'status': 'status'
-            }
-            
-            # Find the main profile table
-            tables = soup.find_all('table')
-            
-            for table in tables:
-                rows = table.find_all('tr')
-                for row in rows:
-                    cells = row.find_all(['th', 'td'])
-                    
-                    # Handle 4-column layout (th-td-th-td) - two label-value pairs per row
-                    if len(cells) >= 4:
-                        # First pair (cells 0 and 1)
-                        label1 = cells[0].get_text(strip=True).replace(':', '').strip().lower()
-                        value_cell1 = cells[1]
-                        # Remove any anchor tags (like "Update" links)
-                        for a in value_cell1.find_all('a'):
-                            a.decompose()
-                        value1 = value_cell1.get_text(strip=True)
-                        
-                        if label1 in field_mapping and value1:
-                            profile_data[field_mapping[label1]] = value1
-                        
-                        # Second pair (cells 2 and 3)
-                        label2 = cells[2].get_text(strip=True).replace(':', '').strip().lower()
-                        value_cell2 = cells[3]
-                        # Remove any anchor tags
-                        for a in value_cell2.find_all('a'):
-                            a.decompose()
-                        value2 = value_cell2.get_text(strip=True)
-                        
-                        if label2 in field_mapping and value2:
-                            profile_data[field_mapping[label2]] = value2
-                    
-                    # Handle 2-column layout (th-td) - single label-value pair per row
-                    elif len(cells) >= 2:
-                        label = cells[0].get_text(strip=True).replace(':', '').strip().lower()
-                        # Get value and clean it - remove any links/buttons
-                        value_cell = cells[1]
-                        # Remove any anchor tags (like "Update" links)
-                        for a in value_cell.find_all('a'):
-                            a.decompose()
-                        value = value_cell.get_text(strip=True)
-                        
-                        if label in field_mapping and value:
-                            profile_data[field_mapping[label]] = value
-            
-            # Also extract from span elements (header info)
-            username_span = soup.find('span', {'id': lambda x: x and ('lblUsername' in x or 'lbl_Username' in x)})
-            if username_span:
-                profile_data['cms_username'] = username_span.get_text(strip=True)
-            
-            name_span = soup.find('span', {'id': lambda x: x and ('lblName' in x or 'lblStudentName' in x or 'lbl_Name' in x)})
-            if name_span and 'name' not in profile_data:
-                profile_data['name'] = name_span.get_text(strip=True)
-            
-            email_span = soup.find('span', {'id': lambda x: x and ('lblEmail' in x or 'lbl_Email' in x)})
-            if email_span and 'university_email' not in profile_data:
-                profile_data['university_email'] = email_span.get_text(strip=True)
-                
-            # ULTRA ROBUST FALLBACK: Search for the literal text "Name" or "Student Name" 
-            # and grab the next sibling element's text.
-            import re
-            if 'name' not in profile_data:
-                name_labels = soup.find_all(string=re.compile(r'^\s*(Name|Student Name)\s*:?\s*$', re.IGNORECASE))
-                for label_node in name_labels:
-                    parent = label_node.parent
-                    next_node = parent.find_next_sibling()
-                    if next_node:
-                        val = next_node.get_text(strip=True)
-                        if val and len(val) > 2:
-                            profile_data['name'] = val
-                            break
-            
-            # If name is STILL not found, sometimes it's nested differently (e.g. <div><span>Name</span><span>VALUE</span></div>)
-            if 'name' not in profile_data:
-                name_labels = soup.find_all(string=re.compile(r'^\s*(Name|Student Name)\s*:?\s*$', re.IGNORECASE))
-                for label_node in name_labels:
-                    # Look at all parent's siblings and children
-                    container = label_node.find_parent(['tr', 'div', 'li'])
-                    if container:
-                        text_content = container.get_text(separator='|', strip=True)
-                        parts = [p.strip() for p in text_content.split('|') if p.strip()]
-                        for i, part in enumerate(parts):
-                            if part.lower() in ['name', 'student name', 'name:', 'student name:'] and i + 1 < len(parts):
-                                val = parts[i+1].strip()
-                                if val and len(val) > 2:
-                                    profile_data['name'] = val
-                                    break
-                    if 'name' in profile_data:
-                        break
-            
-            return profile_data
-            
-        except Exception as e:
-            print(f"Error parsing profile: {e}")
             import traceback
             traceback.print_exc()
             return None

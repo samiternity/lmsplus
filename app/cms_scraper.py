@@ -375,11 +375,16 @@ class BahriaCMSScraper:
             response.raise_for_status()
             
             # If we get redirected to login page, we're not logged in
-            if 'Login.aspx' in response.url:
+            if 'Login.aspx' in response.url or 'tbEnrollment' in response.text or 'tbPassword' in response.text:
                 return False
             
             # Check for common elements that indicate successful login
-            if 'Student Portal' in response.text or 'TimeTable' in response.text:
+            if (
+                'Student Portal' in response.text
+                or 'ProfileInfo_lblUsername' in response.text
+                or 'Logoff.aspx' in response.text
+                or 'TimeTable' in response.text
+            ):
                 return True
             
             return False
@@ -469,6 +474,8 @@ class BahriaCMSScraper:
                         return "EXPIRED"
                     if 'dashboard' in title_lower:
                         return "STALE_TOKEN"
+                if soup.find(id='BodyPH_divAttendanceSummaryChart'):
+                    return "STALE_TOKEN"
                 return "OK"
             
             state = _check_page_state(soup, body_text)
@@ -500,7 +507,18 @@ class BahriaCMSScraper:
             logger.warning("Attendance summary page contains login elements, session expired")
             return "EXPIRED"
 
-        if ('student dashboard' in page_text or bool(re.search(r'<title>[^<]*Dashboard', raw_html, re.I))) and not ('present' in page_text and 'absent' in page_text):
+        has_attendance_table = any(
+            'present' in t.get_text(separator=' ', strip=True).lower()
+            and 'absent' in t.get_text(separator=' ', strip=True).lower()
+            for t in soup.find_all('table')
+        )
+        is_dashboard_page = (
+            'student dashboard' in page_text
+            or bool(re.search(r'<title>[^<]*Dashboard', raw_html, re.I))
+            or bool(soup.find(id='BodyPH_divAttendanceSummaryChart'))
+            or 'renderattendancesemester' in raw_html
+        )
+        if is_dashboard_page and not has_attendance_table:
             logger.warning("Attendance summary page contains dashboard text, token invalid")
             return "STALE_TOKEN"
 
@@ -1475,6 +1493,10 @@ class BahriaCMSScraper:
             if dashboard_response.status_code != 200:
                 logger.warning(f"Failed to access dashboard. Status: {dashboard_response.status_code}")
                 return None
+
+            if 'Login.aspx' in dashboard_response.url or 'tbEnrollment' in dashboard_response.text:
+                logger.debug("Session expired while accessing dashboard. Please login again.")
+                return None
             
             # Give the server a bit more time to fully establish the session/profile data
             time.sleep(3)
@@ -1488,7 +1510,7 @@ class BahriaCMSScraper:
                 return None
             
             # Check if we got redirected back to login
-            if 'Login.aspx' in response.url:
+            if 'Login.aspx' in response.url or 'tbEnrollment' in response.text:
                 logger.debug("Session expired. Please login again.")
                 return None
             
@@ -1517,8 +1539,30 @@ class BahriaCMSScraper:
             logger.warning(f"Error saving profile to Firebase: {e}")
             return False
     
+    @staticmethod
+    def _clean_profile_value(element):
+        """Extract clean text from a profile value cell (<dd> or <td>) without mutating soup."""
+        if not element:
+            return ''
+        frag = BeautifulSoup(str(element), 'html.parser')
+        for unwanted in frag.select('.sp-action, .text-muted, button, script, style'):
+            unwanted.decompose()
+        for link in frag.find_all('a'):
+            href = (link.get('href') or '').strip().lower()
+            text = link.get_text(strip=True).lower()
+            if not href or href == '#' or href.startswith('javascript:') or text in {'update', 'edit', 'add', ''}:
+                link.decompose()
+        return re.sub(r'\s+', ' ', frag.get_text(' ', strip=True)).strip()
+
+    @staticmethod
+    def _normalize_profile_label(element):
+        """Normalize a profile field label (<dt>, <th>, or <td>) for mapping lookup."""
+        if not element:
+            return ''
+        return re.sub(r'\s+', ' ', element.get_text(' ', strip=True)).replace(':', '').strip().lower()
+
     def parse_profile(self, soup):
-        """Parse profile information from the HTML"""
+        """Parse profile information from the HTML (supports updated card/dl UI and legacy tables)."""
         try:
             profile_data = {
                 'scraped_at': datetime.now().isoformat()
@@ -1540,6 +1584,7 @@ class BahriaCMSScraper:
                 'program': 'program',
                 'degree duration': 'degree_duration',
                 'intake semester': 'intake_semester',
+                'intake': 'intake_semester',
                 'max semester': 'max_semester',
                 
                 # Contact Information
@@ -1549,6 +1594,8 @@ class BahriaCMSScraper:
                 'phone no': 'phone_no',
                 'personal email': 'personal_email',
                 'university email': 'university_email',
+                'linkedin profile': 'linkedin_profile',
+                'linkedin': 'linkedin_profile',
                 
                 # Address Information
                 'current address': 'current_address',
@@ -1563,57 +1610,81 @@ class BahriaCMSScraper:
                 'nationality': 'nationality',
                 'domicile': 'domicile',
                 'campus': 'campus',
+                'institute': 'institute',
                 'department': 'department',
                 'batch': 'batch',
                 'section': 'section',
                 'advisor': 'advisor',
                 'status': 'status'
             }
-            
-            # Find the main profile table
-            tables = soup.find_all('table')
-            
-            for table in tables:
-                rows = table.find_all('tr')
-                for row in rows:
+
+            def _record_field(label, value):
+                if label in field_mapping and value:
+                    profile_data[field_mapping[label]] = value
+
+            # 1. Updated CMS UI: <dl class="sp-fields"> with <div class="sp-field"><dt>/<dd>
+            for field in soup.select('.sp-field'):
+                dt = field.find('dt')
+                dd = field.find('dd')
+                if dt and dd:
+                    _record_field(self._normalize_profile_label(dt), self._clean_profile_value(dd))
+
+            for dl in soup.find_all('dl'):
+                for dt in dl.find_all('dt'):
+                    if dt.find_parent(class_='sp-field'):
+                        continue
+                    dd = dt.find_next_sibling('dd')
+                    if dd:
+                        _record_field(self._normalize_profile_label(dt), self._clean_profile_value(dd))
+
+            # 2. Legacy CMS UI: <table> rows (4-col th-td-th-td and 2-col th-td)
+            for table in soup.find_all('table'):
+                for row in table.find_all('tr'):
                     cells = row.find_all(['th', 'td'])
-                    
-                    # Handle 4-column layout (th-td-th-td) - two label-value pairs per row
                     if len(cells) >= 4:
-                        # First pair (cells 0 and 1)
-                        label1 = cells[0].get_text(strip=True).replace(':', '').strip().lower()
-                        value_cell1 = cells[1]
-                        # Remove any anchor tags (like "Update" links)
-                        for a in value_cell1.find_all('a'):
-                            a.decompose()
-                        value1 = value_cell1.get_text(strip=True)
-                        
-                        if label1 in field_mapping and value1:
-                            profile_data[field_mapping[label1]] = value1
-                        
-                        # Second pair (cells 2 and 3)
-                        label2 = cells[2].get_text(strip=True).replace(':', '').strip().lower()
-                        value_cell2 = cells[3]
-                        # Remove any anchor tags
-                        for a in value_cell2.find_all('a'):
-                            a.decompose()
-                        value2 = value_cell2.get_text(strip=True)
-                        
-                        if label2 in field_mapping and value2:
-                            profile_data[field_mapping[label2]] = value2
-                    
-                    # Handle 2-column layout (th-td) - single label-value pair per row
+                        _record_field(self._normalize_profile_label(cells[0]), self._clean_profile_value(cells[1]))
+                        _record_field(self._normalize_profile_label(cells[2]), self._clean_profile_value(cells[3]))
                     elif len(cells) >= 2:
-                        label = cells[0].get_text(strip=True).replace(':', '').strip().lower()
-                        # Get value and clean it - remove any links/buttons
-                        value_cell = cells[1]
-                        # Remove any anchor tags (like "Update" links)
-                        for a in value_cell.find_all('a'):
-                            a.decompose()
-                        value = value_cell.get_text(strip=True)
-                        
-                        if label in field_mapping and value:
-                            profile_data[field_mapping[label]] = value
+                        _record_field(self._normalize_profile_label(cells[0]), self._clean_profile_value(cells[1]))
+
+            # 3. Updated CMS UI hero card (.sp-hero) for full program title and fallbacks
+            hero = soup.select_one('.sp-hero')
+            if hero:
+                hero_name = hero.find('h2')
+                if hero_name and 'name' not in profile_data:
+                    val = re.sub(r'\s+', ' ', hero_name.get_text(' ', strip=True)).strip()
+                    if val:
+                        profile_data['name'] = val
+
+                for sub in hero.select('.sp-sub'):
+                    sub_text = re.sub(r'\s+', ' ', sub.get_text(' ', strip=True)).strip()
+                    if not sub_text:
+                        continue
+                    if sub.select_one('.glyphicon-education, .fa-graduation-cap'):
+                        profile_data.setdefault('program_full', sub_text)
+                    elif sub.select_one('.glyphicon-envelope, .fa-envelope') or '@' in sub_text:
+                        profile_data.setdefault('university_email', sub_text)
+
+                status_badge = hero.select_one('.sp-status')
+                if status_badge and 'status' not in profile_data:
+                    val = re.sub(r'\s+', ' ', status_badge.get_text(' ', strip=True)).strip()
+                    if val:
+                        profile_data['status'] = val
+
+                for chip in hero.select('.sp-chip'):
+                    chip_text = re.sub(r'\s+', ' ', chip.get_text(' ', strip=True)).strip()
+                    if ':' in chip_text:
+                        label, val = chip_text.split(':', 1)
+                        key = field_mapping.get(label.strip().lower())
+                        val = val.strip()
+                        if key and val and key not in profile_data:
+                            profile_data[key] = val
+
+            # Keep campus populated when updated UI labels the field "Institute"
+            if 'campus' not in profile_data and 'institute' in profile_data:
+                profile_data['campus'] = profile_data['institute']
+            elif 'institute' not in profile_data and 'campus' in profile_data:
+                profile_data['institute'] = profile_data['campus']
             
             # Also extract from span elements (header info)
             username_span = soup.find('span', {'id': lambda x: x and ('lblUsername' in x or 'lbl_Username' in x)})
@@ -1630,7 +1701,6 @@ class BahriaCMSScraper:
                 
             # ULTRA ROBUST FALLBACK: Search for the literal text "Name" or "Student Name" 
             # and grab the next sibling element's text.
-            import re
             if 'name' not in profile_data:
                 name_labels = soup.find_all(string=re.compile(r'^\s*(Name|Student Name)\s*:?\s*$', re.IGNORECASE))
                 for label_node in name_labels:
@@ -1683,8 +1753,15 @@ class BahriaCMSScraper:
             if 'QualityAssurance' in final_url or 'QualityAssuranceSurveys' in final_url or 'Complete/evaluate the surveys first' in resp_text or 'Surveys (Pending)' in resp_text:
                 logger.debug("[SURVEY] Logged in to CMS, but redirected to survey page — surveys pending")
                 return True
-            # Normal dashboard access
-            if 'Student Portal' in resp_text or ('Dashboard' in final_url and 'tbEnrollment' not in resp_text):
+            # Normal dashboard access (updated and legacy CMS UI markers)
+            if (
+                'Student Portal' in resp_text
+                or 'ProfileInfo_lblUsername' in resp_text
+                or 'Dashboard - Bahria University' in resp_text
+                or 'BodyPH_spanStudentStatus' in resp_text
+                or 'Logoff.aspx' in resp_text
+                or ('Dashboard' in final_url and 'tbEnrollment' not in resp_text)
+            ):
                 return True
             # Any non-login page means we're likely still authenticated
             if 'tbEnrollment' not in resp_text and 'tbPassword' not in resp_text:
