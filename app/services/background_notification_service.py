@@ -163,8 +163,8 @@ def _check_attendance(user, account) -> tuple[int, object]:
     # ── Step 2: Fast Atomic Edge Scrape (1-shot Login + Attendance) ───────────
     # Guarantees identical egress IP to prevent ASP.NET session termination
     try:
-        from app.routes.auth import get_institute_id_for_enrollment
-        target_inst = get_institute_id_for_enrollment(account.cms_username, fallback=getattr(account, 'institute_id', '2'))
+        from app.routes.auth import resolve_institute_id
+        target_inst = resolve_institute_id(account.cms_username, getattr(account, 'institute_id', None))
         soup = scraper.scrape_attendance_atomic(
             account.cms_username,
             account.cms_password,

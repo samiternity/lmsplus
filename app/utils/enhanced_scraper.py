@@ -22,13 +22,10 @@ class EnhancedCMSScraper(BahriaCMSScraper):
         self.account_id = account.account_id
         
         # Override data directory to use account-specific directory
-        from app.routes.auth import get_institute_id_for_enrollment
+        from app.routes.auth import resolve_institute_id
         account_inst = getattr(account, 'institute_id', None)
         cms_user = getattr(account, 'cms_username', '')
-        resolved_inst = account_inst or get_institute_id_for_enrollment(cms_user)
-        if str(resolved_inst).strip() == '2' and cms_user:
-            resolved_inst = get_institute_id_for_enrollment(cms_user)
-        self.institute_id = str(resolved_inst)
+        self.institute_id = resolve_institute_id(cms_user, account_inst)
         
         # Re-initialize proxy worker with the correct account_id
         # (super().__init__ used 'unknown' because account_id wasn't set yet)
@@ -136,12 +133,13 @@ class EnhancedCMSScraper(BahriaCMSScraper):
         """
         import logging
         from bs4 import BeautifulSoup
-        from app.routes.auth import get_institute_id_for_enrollment
+        from app.routes.auth import resolve_institute_id
         logger = logging.getLogger(__name__)
         
-        target_inst = institute_id
-        if not target_inst or (str(target_inst).strip() == '2' and username and not str(username).strip().startswith('02-')):
-            target_inst = get_institute_id_for_enrollment(username, fallback=getattr(getattr(self, 'account', None), 'institute_id', None) or getattr(self, 'institute_id', '2'))
+        target_inst = resolve_institute_id(
+            username,
+            institute_id or getattr(getattr(self, 'account', None), 'institute_id', None) or getattr(self, 'institute_id', None)
+        )
         payload = {
             "action": action,
             "username": username,
@@ -197,11 +195,11 @@ class EnhancedCMSScraper(BahriaCMSScraper):
 
     def scrape_community_service_atomic(self, username: str, password: str, institute_id: str = None):
         """Scrape community service in a single atomic edge execution (Login + Fetch)."""
-        from app.routes.auth import get_institute_id_for_enrollment
-        target_inst = institute_id
-        if not target_inst or (str(target_inst).strip() == '2' and username and not str(username).strip().startswith('02-')):
-            target_inst = get_institute_id_for_enrollment(username, fallback=getattr(getattr(self, 'account', None), 'institute_id', None) or getattr(self, 'institute_id', '2'))
-        target_institute = str(target_inst)
+        from app.routes.auth import resolve_institute_id
+        target_institute = resolve_institute_id(
+            username,
+            institute_id or getattr(getattr(self, 'account', None), 'institute_id', None) or getattr(self, 'institute_id', None)
+        )
         if target_institute == '5' or (username and str(username).strip().startswith('05-')):
             return None
         return self.scrape_page_atomic("community_service", username, password, target_institute)
@@ -225,12 +223,13 @@ class EnhancedCMSScraper(BahriaCMSScraper):
         Returns dict with raw HTML and cookies, or None on failure.
         """
         import logging
-        from app.routes.auth import get_institute_id_for_enrollment
+        from app.routes.auth import resolve_institute_id
         logger = logging.getLogger(__name__)
 
-        target_inst = institute_id
-        if not target_inst or (str(target_inst).strip() == '2' and username and not str(username).strip().startswith('02-')):
-            target_inst = get_institute_id_for_enrollment(username, fallback=getattr(getattr(self, 'account', None), 'institute_id', None) or getattr(self, 'institute_id', '2'))
+        target_inst = resolve_institute_id(
+            username,
+            institute_id or getattr(getattr(self, 'account', None), 'institute_id', None) or getattr(self, 'institute_id', None)
+        )
         payload = {
             "action": "full_sync",
             "username": username,
@@ -346,8 +345,8 @@ class EnhancedCMSScraper(BahriaCMSScraper):
         # ── Step 1: Fast Atomic Edge Scrape (1-shot Login + Attendance) ───────────
         try:
             password = getattr(self.account, 'cms_password', None)
-            from app.routes.auth import get_institute_id_for_enrollment
-            inst_id = get_institute_id_for_enrollment(target_username, fallback=getattr(self, 'institute_id', None) or getattr(self.account, 'institute_id', '2'))
+            from app.routes.auth import resolve_institute_id
+            inst_id = resolve_institute_id(target_username, getattr(self, 'institute_id', None) or getattr(self.account, 'institute_id', None))
             if password:
                 soup = self.scrape_attendance_atomic(target_username, password, inst_id)
                 if soup:
@@ -386,8 +385,8 @@ class EnhancedCMSScraper(BahriaCMSScraper):
         # ── Step 1: Fast Atomic Edge Scrape (1-shot Login + Timetable) ────────────
         try:
             password = getattr(self.account, 'cms_password', None)
-            from app.routes.auth import get_institute_id_for_enrollment
-            inst_id = get_institute_id_for_enrollment(target_username, fallback=getattr(self, 'institute_id', None) or getattr(self.account, 'institute_id', '2'))
+            from app.routes.auth import resolve_institute_id
+            inst_id = resolve_institute_id(target_username, getattr(self, 'institute_id', None) or getattr(self.account, 'institute_id', None))
             if password:
                 soup = self.scrape_timetable_atomic(target_username, password, inst_id)
                 if soup:
@@ -423,8 +422,8 @@ class EnhancedCMSScraper(BahriaCMSScraper):
         from datetime import datetime
         logger = logging.getLogger(__name__)
         target_username = username or self.account.cms_username
-        from app.routes.auth import get_institute_id_for_enrollment
-        target_institute = str(get_institute_id_for_enrollment(target_username, fallback=getattr(self, 'institute_id', None) or getattr(self.account, 'institute_id', '2')))
+        from app.routes.auth import resolve_institute_id
+        target_institute = resolve_institute_id(target_username, getattr(self, 'institute_id', None) or getattr(self.account, 'institute_id', None))
         if target_institute == '5' or (target_username and str(target_username).strip().startswith('05-')):
             logger.info(f"[{self.account_id}] Skipping community service scrape (IPP campus).")
             cs_data = {
@@ -480,8 +479,8 @@ class EnhancedCMSScraper(BahriaCMSScraper):
         # ── Step 1: Fast Atomic Edge Scrape (1-shot Login + Results) ─────────────
         try:
             password = getattr(self.account, 'cms_password', None)
-            from app.routes.auth import get_institute_id_for_enrollment
-            inst_id = get_institute_id_for_enrollment(target_username, fallback=getattr(self, 'institute_id', None) or getattr(self.account, 'institute_id', '2'))
+            from app.routes.auth import resolve_institute_id
+            inst_id = resolve_institute_id(target_username, getattr(self, 'institute_id', None) or getattr(self.account, 'institute_id', None))
             if password:
                 soup = self.scrape_gpa_data_atomic(target_username, password, inst_id)
                 if soup:
@@ -516,12 +515,13 @@ class EnhancedCMSScraper(BahriaCMSScraper):
         """
         import logging
         from bs4 import BeautifulSoup
-        from app.routes.auth import get_institute_id_for_enrollment
+        from app.routes.auth import resolve_institute_id
         logger = logging.getLogger(__name__)
 
-        target_inst = institute_id
-        if not target_inst or (str(target_inst).strip() == '2' and username and not str(username).strip().startswith('02-')):
-            target_inst = get_institute_id_for_enrollment(username, fallback=getattr(getattr(self, 'account', None), 'institute_id', None) or getattr(self, 'institute_id', '2'))
+        target_inst = resolve_institute_id(
+            username,
+            institute_id or getattr(getattr(self, 'account', None), 'institute_id', None) or getattr(self, 'institute_id', None)
+        )
         payload = {
             "action": "attendance_summary",
             "username": username,
@@ -595,8 +595,8 @@ class EnhancedCMSScraper(BahriaCMSScraper):
         """
         target_username = username or self.account.cms_username
         target_password = password or getattr(self.account, 'cms_password', None)
-        from app.routes.auth import get_institute_id_for_enrollment
-        target_institute = get_institute_id_for_enrollment(target_username, fallback=getattr(self, 'institute_id', None) or getattr(self.account, 'institute_id', '2'))
+        from app.routes.auth import resolve_institute_id
+        target_institute = resolve_institute_id(target_username, getattr(self, 'institute_id', None) or getattr(self.account, 'institute_id', None))
 
         # ── Step 1: Fast Atomic Edge Scrape ──────────────────────────────────────
         if target_password and (course_code or detail_url):
@@ -655,8 +655,8 @@ class EnhancedCMSScraper(BahriaCMSScraper):
         # ── Step 1: Fast Atomic Edge Scrape (1-shot Login + Profile) ─────────────
         try:
             password = getattr(self.account, 'cms_password', None)
-            from app.routes.auth import get_institute_id_for_enrollment
-            inst_id = get_institute_id_for_enrollment(target_username, fallback=getattr(self, 'institute_id', None) or getattr(self.account, 'institute_id', '2'))
+            from app.routes.auth import resolve_institute_id
+            inst_id = resolve_institute_id(target_username, getattr(self, 'institute_id', None) or getattr(self.account, 'institute_id', None))
             if password:
                 soup = self.scrape_profile_atomic(target_username, password, inst_id)
                 if soup:
@@ -1180,11 +1180,9 @@ class MultiAccountScraperManager:
 
         completed_steps = ['auth']
         failed_steps = []
-        from app.routes.auth import get_institute_id_for_enrollment
+        from app.routes.auth import resolve_institute_id
         cms_user = str(getattr(account, 'cms_username', '') or '')
-        institute_id = str(getattr(account, 'institute_id', '') or '')
-        if not institute_id or (institute_id == '2' and cms_user and not cms_user.startswith('02-')):
-            institute_id = get_institute_id_for_enrollment(cms_user, fallback=institute_id or '2')
+        institute_id = resolve_institute_id(cms_user, getattr(account, 'institute_id', None))
         is_ipp = institute_id == '5' or cms_user.startswith('05-')
 
         def save_fallback_profile():
@@ -1512,11 +1510,9 @@ class MultiAccountScraperManager:
             from app.utils.data_manager import data_manager
             completed_steps = []
             failed_steps = []
-            from app.routes.auth import get_institute_id_for_enrollment
+            from app.routes.auth import resolve_institute_id
             cms_user = str(getattr(account, 'cms_username', '') or '')
-            inst_id = str(getattr(account, 'institute_id', '') or '')
-            if not inst_id or (inst_id == '2' and cms_user and not cms_user.startswith('02-')):
-                inst_id = get_institute_id_for_enrollment(cms_user, fallback=inst_id or '2')
+            inst_id = resolve_institute_id(cms_user, getattr(account, 'institute_id', None))
             is_ipp = inst_id == '5' or cms_user.startswith('05-')
             
             def save_fallback_profile():

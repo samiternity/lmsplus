@@ -534,12 +534,8 @@ class CMSAccount:
         self.cms_password = cms_password  # This will be encrypted when stored
         self.display_name = display_name or cms_username
         self.student_name = student_name  # Actual student name from CMS profile
-        from app.routes.auth import get_institute_id_for_enrollment
-        resolved_inst = get_institute_id_for_enrollment(cms_username)
-        if not institute_id or str(institute_id).strip() == '2':
-            self.institute_id = resolved_inst
-        else:
-            self.institute_id = str(institute_id)
+        from app.routes.auth import resolve_institute_id
+        self.institute_id = resolve_institute_id(cms_username, institute_id)
         self.is_active = is_active
         self.created_at = created_at or datetime.now().isoformat()
         self.last_login = last_login
@@ -548,13 +544,13 @@ class CMSAccount:
     
     def to_dict(self):
         """Convert account to dictionary for storage"""
-        from app.routes.auth import get_institute_id_for_enrollment
+        from app.routes.auth import resolve_institute_id
         data = {
             'account_id': self.account_id,
             'cms_username': self.cms_username,
             'display_name': self.display_name,
             'student_name': self.student_name,
-            'institute_id': getattr(self, 'institute_id', None) or get_institute_id_for_enrollment(self.cms_username),
+            'institute_id': resolve_institute_id(self.cms_username, getattr(self, 'institute_id', None)),
             'is_active': self.is_active,
             'created_at': self.created_at,
             'last_login': self.last_login
@@ -589,13 +585,10 @@ class CMSAccount:
             except Exception as e:
                 logger.warning(f"Error loading LMS credentials for account {data.get('account_id')}: {e}")
         
-        from app.routes.auth import get_institute_id_for_enrollment
+        from app.routes.auth import resolve_institute_id
         raw_inst = data.get('institute_id')
         cms_user = data.get('cms_username')
-        resolved_inst = raw_inst or get_institute_id_for_enrollment(cms_user)
-        # Self-heal legacy institute_id='2' if username prefix belongs to another campus
-        if str(resolved_inst).strip() == '2' and cms_user:
-            resolved_inst = get_institute_id_for_enrollment(cms_user)
+        resolved_inst = resolve_institute_id(cms_user, raw_inst)
         
         account = cls(
             account_id=data['account_id'],
@@ -975,10 +968,8 @@ class User(UserMixin):
     
     def set_cms_account(self, cms_username, cms_password, display_name=None, institute_id=None):
         """Set the single CMS account for this user"""
-        from app.routes.auth import get_institute_id_for_enrollment
-        resolved_inst = institute_id or get_institute_id_for_enrollment(cms_username, fallback='2')
-        if str(resolved_inst).strip() == '2' and cms_username and not str(cms_username).strip().startswith('02-'):
-            resolved_inst = get_institute_id_for_enrollment(cms_username)
+        from app.routes.auth import resolve_institute_id
+        resolved_inst = resolve_institute_id(cms_username, institute_id)
 
         # Generate account ID if not exists
         if not self.account_id:

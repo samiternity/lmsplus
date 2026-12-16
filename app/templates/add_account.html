@@ -186,6 +186,28 @@
 
 
 
+            <div class="form-group">
+                <label class="form-label" for="institute_id">Campus</label>
+                <select id="institute_id" name="institute_id" class="form-input">
+                    <option value="1">Islamabad E-8 Campus</option>
+                    <option value="2" selected>Karachi Campus</option>
+                    <option value="3">Lahore Campus</option>
+                    <option value="4">NCMPR</option>
+                    <option value="5">IPP (Karachi)</option>
+                    <option value="6">Health Sciences (Karachi)</option>
+                    <option value="7">PN School Of Logistics</option>
+                    <option value="8">PN Nursing College</option>
+                    <option value="9">Islamabad H-11 Campus</option>
+                    <option value="10">Finishing School</option>
+                    <option value="11">National School of Hydrography</option>
+                    <option value="12">Health Sciences (Islamabad)</option>
+                    <option value="13">BU College of Nursing</option>
+                    <option value="14">ODL</option>
+                    <option value="15">School for Underwater Medicine</option>
+                </select>
+                <div class="form-help">Auto-selected from enrollment prefix. Switch manually if your campus was migrated.</div>
+            </div>
+
             <button type="submit" class="btn btn-primary btn-add-account" id="addAccountBtn">
                 <span class="loading"></span>
                 <span class="btn-text">Add CMS Account</span>
@@ -214,6 +236,27 @@ document.addEventListener('DOMContentLoaded', function() {
     if (!form || !addBtn || !btnText) {
         console.error('Required elements not found');
         return;
+    }
+
+    const cmsUsernameInput = document.getElementById('cms_username');
+    const instituteSelect = document.getElementById('institute_id');
+    if (cmsUsernameInput && instituteSelect) {
+        let lastAutoPrefix = null;
+        const syncCampusFromPrefix = () => {
+            const val = cmsUsernameInput.value.trim();
+            const prefix = val.length >= 2 ? val.substring(0, 2) : '';
+            if (prefix === lastAutoPrefix) return;
+            lastAutoPrefix = prefix;
+            const parsed = parseInt(prefix, 10);
+            if (/^\d{2}$/.test(prefix) && parsed >= 1 && parsed <= 15) {
+                instituteSelect.value = String(parsed);
+            } else if (!prefix) {
+                instituteSelect.value = '2';
+            }
+        };
+        cmsUsernameInput.addEventListener('input', syncCampusFromPrefix);
+        cmsUsernameInput.addEventListener('change', syncCampusFromPrefix);
+        syncCampusFromPrefix();
     }
 
     form.addEventListener('submit', function(e) {

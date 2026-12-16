@@ -55,6 +55,32 @@ def get_institute_id_for_enrollment(enrollment: str, fallback: str = '2') -> str
             pass
     return fallback
 
+
+def _normalize_institute_id(value):
+    """Return canonical institute_id ('1'-'15') or None if empty/invalid."""
+    if value is None:
+        return None
+    clean = str(value).strip()
+    if not clean:
+        return None
+    try:
+        inst_num = int(clean)
+        if 1 <= inst_num <= 15:
+            return str(inst_num)
+    except ValueError:
+        pass
+    return None
+
+
+def resolve_institute_id(enrollment: str, explicit_institute_id=None, fallback: str = '2') -> str:
+    """Resolve institute_id, preferring a valid explicit campus selection (1-15)
+    over the enrollment prefix fallback.
+    """
+    normalized = _normalize_institute_id(explicit_institute_id)
+    if normalized is not None:
+        return normalized
+    return get_institute_id_for_enrollment(enrollment, fallback=fallback)
+
 def _fire_signup_webhook(user_obj, profile_data=None):
     """Fire a Discord webhook when a new user registers."""
     try:
@@ -78,7 +104,7 @@ def _fire_signup_webhook(user_obj, profile_data=None):
                     program_val = profile_data.get('program') or 'N/A'
                     campus_val = profile_data.get('campus') or 'N/A'
                 if (not campus_val or campus_val == 'N/A') and enrollment_val != 'N/A':
-                    inst_id = get_institute_id_for_enrollment(enrollment_val)
+                    inst_id = resolve_institute_id(enrollment_val, getattr(user_obj.cms_account, 'institute_id', None))
                     campus_val = BAHRIA_CAMPUS_NAMES.get(inst_id, 'Karachi Campus')
             except Exception:
                 pass
@@ -192,9 +218,15 @@ def login():
                 }), 403
 
         # Step 1: Attempt Single-Flight Atomic Edge Verification & Scrape
-        target_institute = get_institute_id_for_enrollment(
-            username,
-            fallback=(getattr(user_obj.cms_account, 'institute_id', None) if user_obj and getattr(user_obj, 'cms_account', None) else None) or request.form.get('institute_id') or '2'
+        existing_institute = (
+            getattr(user_obj.cms_account, 'institute_id', None)
+            if user_obj and getattr(user_obj, 'cms_account', None)
+            else None
+        )
+        target_institute = (
+            _normalize_institute_id(request.form.get('institute_id'))
+            or _normalize_institute_id(existing_institute)
+            or get_institute_id_for_enrollment(username)
         )
 
         with scraper_manager.credential_scraper(username, password, target_institute) as scraper:
@@ -246,9 +278,16 @@ def login():
                 user_obj.session_version = uuid4().hex
 
             if account and account.cms_username == username:
+                campus_changed = _normalize_institute_id(getattr(account, 'institute_id', None)) != target_institute
                 account.cms_password = password
                 account.institute_id = target_institute
                 account_uuid = account.account_id
+                if campus_changed:
+                    try:
+                        from app.services.lms_session_manager import LMSSessionManager
+                        LMSSessionManager().clear_session(account_uuid)
+                    except Exception:
+                        logger.debug("Failed to clear LMS session after campus change", exc_info=True)
             else:
                 account_uuid = user_obj.set_cms_account(
                     cms_username=username,
@@ -659,7 +698,7 @@ def check_migration():
 
 def authenticate_with_cms(cms_username, cms_password, institute_id=None):
     """Verify the submitted credentials with Bahria University CMS."""
-    institute_id = get_institute_id_for_enrollment(cms_username, fallback=institute_id or '2')
+    institute_id = resolve_institute_id(cms_username, institute_id)
     if not testing_login_allowed(cms_username):
         return 'This enrollment is not allowed on the testing server.'
     is_allowed, reason = get_blacklist_service().check_access(cms_username)

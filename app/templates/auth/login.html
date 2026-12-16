@@ -546,28 +546,48 @@
     line-height: 1.3;
 }
 
-/* Static Campus Badge */
+/* Interactive Campus Selector */
 .campus-selector {
     width: 100%;
     height: 2.75rem;
-    padding: 0 1.5rem 0 3rem;
+    padding: 0 2.5rem 0 3rem;
     font-size: 0.9rem;
-    background: rgba(255, 255, 255, 0.03);
-    color: var(--text-muted);
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    font-family: inherit;
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text-primary);
+    border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: 9999px;
     box-sizing: border-box;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    cursor: not-allowed;
-    user-select: none;
+    cursor: pointer;
+    appearance: none;
+    -webkit-appearance: none;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
 }
 
-.campus-selector:focus-visible {
+.campus-selector option {
+    background: #0f172a;
+    color: #f8fafc;
+}
+
+.campus-selector:hover {
+    border-color: rgba(255, 255, 255, 0.28);
+}
+
+.campus-selector:focus-visible,
+.campus-selector:focus {
     outline: none;
     border-color: var(--primary-color);
     box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.2);
+}
+
+.campus-chevron {
+    position: absolute;
+    right: 1.1rem;
+    top: 50%;
+    transform: translateY(-50%);
+    font-size: 0.75rem;
+    color: var(--text-muted);
+    pointer-events: none;
 }
 
 .helper-note {
@@ -819,23 +839,33 @@
                 </div>
             </div>
 
-            <input type="hidden" name="institute_id" id="institute_id" value="2">
             <div class="form-group">
                 <div class="input-wrapper">
-                    <div class="campus-selector" 
-                         id="campusDisplay"
-                         role="button" 
-                         tabindex="0"
-                         aria-haspopup="false"
-                         aria-disabled="true"
-                         onclick="document.getElementById('campusNote').style.display='flex';"
-                         onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault(); document.getElementById('campusNote').style.display='flex';}">
-                        Karachi Campus
-                    </div>
+                    <select class="campus-selector"
+                            name="institute_id"
+                            id="institute_id"
+                            aria-label="Campus">
+                        <option value="1">Islamabad E-8 Campus</option>
+                        <option value="2" selected>Karachi Campus</option>
+                        <option value="3">Lahore Campus</option>
+                        <option value="4">NCMPR</option>
+                        <option value="5">IPP (Karachi)</option>
+                        <option value="6">Health Sciences (Karachi)</option>
+                        <option value="7">PN School Of Logistics</option>
+                        <option value="8">PN Nursing College</option>
+                        <option value="9">Islamabad H-11 Campus</option>
+                        <option value="10">Finishing School</option>
+                        <option value="11">National School of Hydrography</option>
+                        <option value="12">Health Sciences (Islamabad)</option>
+                        <option value="13">BU College of Nursing</option>
+                        <option value="14">ODL</option>
+                        <option value="15">School for Underwater Medicine</option>
+                    </select>
                     <i class="form-icon fas fa-map-marker-alt" aria-hidden="true"></i>
+                    <i class="fas fa-chevron-down campus-chevron" aria-hidden="true"></i>
                 </div>
-                <div id="campusNote" class="helper-note warning" style="display: none;" role="alert">
-                    <i class="fas fa-info-circle" aria-hidden="true"></i> Campus auto-detected from your Bahria enrollment prefix.
+                <div id="campusNote" class="helper-note" style="display: flex;">
+                    <i class="fas fa-info-circle" aria-hidden="true"></i> Auto-selected from enrollment prefix. Switch manually if your campus was migrated.
                 </div>
             </div>
 
@@ -875,23 +905,33 @@
                 </div>
             </div>
 
-            <input type="hidden" name="cms_institute_id" id="cms_institute_id" value="2">
             <div class="form-group">
                 <div class="input-wrapper">
-                    <div class="campus-selector" 
-                         id="cmsCampusDisplay"
-                         role="button" 
-                         tabindex="0"
-                         aria-haspopup="false"
-                         aria-disabled="true"
-                         onclick="document.getElementById('cmsCampusNote').style.display='flex';"
-                         onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault(); document.getElementById('cmsCampusNote').style.display='flex';}">
-                        Karachi Campus
-                    </div>
+                    <select class="campus-selector"
+                            name="cms_institute_id"
+                            id="cms_institute_id"
+                            aria-label="Campus">
+                        <option value="1">Islamabad E-8 Campus</option>
+                        <option value="2" selected>Karachi Campus</option>
+                        <option value="3">Lahore Campus</option>
+                        <option value="4">NCMPR</option>
+                        <option value="5">IPP (Karachi)</option>
+                        <option value="6">Health Sciences (Karachi)</option>
+                        <option value="7">PN School Of Logistics</option>
+                        <option value="8">PN Nursing College</option>
+                        <option value="9">Islamabad H-11 Campus</option>
+                        <option value="10">Finishing School</option>
+                        <option value="11">National School of Hydrography</option>
+                        <option value="12">Health Sciences (Islamabad)</option>
+                        <option value="13">BU College of Nursing</option>
+                        <option value="14">ODL</option>
+                        <option value="15">School for Underwater Medicine</option>
+                    </select>
                     <i class="form-icon fas fa-map-marker-alt" aria-hidden="true"></i>
+                    <i class="fas fa-chevron-down campus-chevron" aria-hidden="true"></i>
                 </div>
-                <div id="cmsCampusNote" class="helper-note warning" style="display: none;" role="alert">
-                    <i class="fas fa-info-circle" aria-hidden="true"></i> Campus auto-detected from your Bahria enrollment prefix.
+                <div id="cmsCampusNote" class="helper-note" style="display: flex;">
+                    <i class="fas fa-info-circle" aria-hidden="true"></i> Auto-selected from enrollment prefix. Switch manually if your campus was migrated.
                 </div>
             </div>
             {% endif %}
@@ -1088,40 +1128,37 @@ document.addEventListener('DOMContentLoaded', function() {
         '15': { id: '15', name: 'School for Underwater Medicine' }
     };
 
-    // Campus auto-switching logic
-    function handleCampusAutoSwitch(inputEl, displayEl, hiddenInputEl) {
-        if (!inputEl || !displayEl) return;
-        const val = inputEl.value.trim();
-        const prefix = val.length >= 2 ? val.substring(0, 2) : '';
-        const match = CAMPUS_MAP[prefix];
-        if (match) {
-            displayEl.textContent = match.name;
-            if (hiddenInputEl) hiddenInputEl.value = match.id;
-        } else {
-            displayEl.textContent = 'Karachi Campus';
-            if (hiddenInputEl) hiddenInputEl.value = '2';
+    // Campus auto-switching logic (preserves manual selection while 2-digit prefix stays the same)
+    function attachCampusAutoSwitch(inputEl, selectEl) {
+        if (!inputEl || !selectEl) return;
+        let lastAutoPrefix = null;
+
+        function syncCampusFromPrefix() {
+            const val = inputEl.value.trim();
+            const prefix = val.length >= 2 ? val.substring(0, 2) : '';
+            if (prefix === lastAutoPrefix) return;
+            lastAutoPrefix = prefix;
+
+            const match = CAMPUS_MAP[prefix];
+            if (match) {
+                selectEl.value = match.id;
+            } else if (!prefix) {
+                selectEl.value = '2';
+            }
         }
+
+        inputEl.addEventListener('input', syncCampusFromPrefix);
+        inputEl.addEventListener('change', syncCampusFromPrefix);
+        syncCampusFromPrefix();
     }
 
     const usernameInput = document.getElementById('username');
-    const campusDisplay = document.getElementById('campusDisplay');
-    const instituteIdInput = document.getElementById('institute_id');
-    if (usernameInput) {
-        usernameInput.addEventListener('input', function() {
-            handleCampusAutoSwitch(usernameInput, campusDisplay, instituteIdInput);
-        });
-        handleCampusAutoSwitch(usernameInput, campusDisplay, instituteIdInput);
-    }
+    const instituteIdSelect = document.getElementById('institute_id');
+    attachCampusAutoSwitch(usernameInput, instituteIdSelect);
 
     const cmsUsernameInput = document.getElementById('cms_username');
-    const cmsCampusDisplay = document.getElementById('cmsCampusDisplay');
-    const cmsInstituteIdInput = document.getElementById('cms_institute_id');
-    if (cmsUsernameInput) {
-        cmsUsernameInput.addEventListener('input', function() {
-            handleCampusAutoSwitch(cmsUsernameInput, cmsCampusDisplay, cmsInstituteIdInput);
-        });
-        handleCampusAutoSwitch(cmsUsernameInput, cmsCampusDisplay, cmsInstituteIdInput);
-    }
+    const cmsInstituteIdSelect = document.getElementById('cms_institute_id');
+    attachCampusAutoSwitch(cmsUsernameInput, cmsInstituteIdSelect);
 
     loginForm.addEventListener('submit', function(e) {
         e.preventDefault();
