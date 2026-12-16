@@ -248,9 +248,9 @@ class BahriaCMSScraper:
     def login(self, username, password, force=False):
         """Login to CMS and maintain session. If force=True, ignore cached sessions."""
         self.username = username
-        from app.routes.auth import get_institute_id_for_enrollment
+        from app.routes.auth import resolve_institute_id
         if username:
-            self.institute_id = get_institute_id_for_enrollment(username, fallback=getattr(self, 'institute_id', '2'))
+            self.institute_id = resolve_institute_id(username, getattr(self, 'institute_id', None))
         try:
             # Check for existing session first unless forced
             if not force and self.load_session(username):

@@ -215,36 +215,60 @@ class TestEnrollmentValidation:
         assert get_institute_id_for_enrollment(None) == '2'
 
 
+    def test_resolve_institute_id_prefers_explicit_selection(self):
+        from app.routes.auth import resolve_institute_id
+        # Explicit valid campus overrides enrollment prefix (e.g., E-8 student migrated to H-11)
+        assert resolve_institute_id('01-000000-016', '9') == '9'
+        assert resolve_institute_id('01-000000-016', '2') == '2'
+        assert resolve_institute_id('01-000000-016', '09') == '9'
+        # Missing or invalid explicit ID falls back to enrollment prefix
+        assert resolve_institute_id('01-000000-016', None) == '1'
+        assert resolve_institute_id('01-000000-016', '') == '1'
+        assert resolve_institute_id('01-000000-016', '0') == '1'
+        assert resolve_institute_id('01-000000-016', '16') == '1'
+        assert resolve_institute_id('01-000000-016', 'invalid') == '1'
+        assert resolve_institute_id('', None) == '2'
+
+
 class TestEnhancedScraperInstituteResolution:
     """Test dynamic institute_id resolution in EnhancedCMSScraper and Account models."""
 
-    def test_account_from_dict_self_heals_legacy_id(self):
+    def test_account_from_dict_preserves_manual_campus_and_falls_back_when_missing(self):
         from app.models.account import CMSAccount
-        data = {
+        migrated = CMSAccount.from_dict({
             'account_id': 'acc-1',
             'cms_username': '01-000000-016',
-            'institute_id': '2'  # Stale legacy ID
-        }
-        acc = CMSAccount.from_dict(data)
-        assert acc.institute_id == '1'
+            'institute_id': '9'
+        })
+        assert migrated.institute_id == '9'
+        assert migrated.to_dict()['institute_id'] == '9'
 
-    def test_user_set_cms_account_self_heals_legacy_id(self):
+        missing_inst = CMSAccount.from_dict({
+            'account_id': 'acc-2',
+            'cms_username': '01-000000-016',
+        })
+        assert missing_inst.institute_id == '1'
+
+    def test_user_set_cms_account_preserves_manual_campus(self):
         user = User(id='test-user-id', username='testuser', email='test@test.com', password_hash='hash')
-        user.set_cms_account('03-111111-001', 'pass123', institute_id='2')
+        user.set_cms_account('01-111111-001', 'pass123', institute_id='9')
+        assert user.cms_account.institute_id == '9'
+
+        user.set_cms_account('03-111111-001', 'pass123', institute_id=None)
         assert user.cms_account.institute_id == '3'
 
-    def test_enhanced_scraper_resolves_and_heals_institute(self):
+    def test_enhanced_scraper_respects_manual_institute(self):
         from app.utils.enhanced_scraper import EnhancedCMSScraper
         from app.models.account import CMSAccount
-        acc = CMSAccount('acc-1', '08-111111-001', 'pass123', institute_id='2')
+        acc = CMSAccount('acc-1', '01-111111-001', 'pass123', institute_id='9')
         scraper = EnhancedCMSScraper(acc)
-        assert scraper.institute_id == '8'
+        assert scraper.institute_id == '9'
 
-    def test_atomic_methods_send_correct_institute_id(self):
+    def test_atomic_methods_send_manual_institute_id(self):
         from unittest.mock import patch, MagicMock
         from app.utils.enhanced_scraper import EnhancedCMSScraper
         from app.models.account import CMSAccount
-        acc = CMSAccount('acc-1', '09-111111-001', 'pass123', institute_id='2')
+        acc = CMSAccount('acc-1', '01-111111-001', 'pass123', institute_id='9')
         scraper = EnhancedCMSScraper(acc)
 
         with patch.object(scraper.session, 'post') as mock_post:
@@ -258,6 +282,27 @@ class TestEnhancedScraperInstituteResolution:
             assert mock_post.called
             sent_payload = mock_post.call_args[1]['json']
             assert sent_payload['institute_id'] == '9'
+
+    def test_login_post_uses_manual_institute_id(self, client):
+        from unittest.mock import patch, MagicMock
+        mock_scraper = MagicMock()
+        mock_scraper.scrape_full_sync_atomic.return_value = {'auth_failed': True}
+        mock_ctx = MagicMock()
+        mock_ctx.__enter__.return_value = mock_scraper
+        mock_ctx.__exit__.return_value = False
+
+        with patch('app.routes.auth.verify_turnstile', return_value=True), \
+             patch('app.routes.auth.scraper_manager.credential_scraper', return_value=mock_ctx) as mock_cred:
+            res = client.post('/auth/login', data={
+                'username': '01-131232-001',
+                'password': 'secret',
+                'institute_id': '9',
+            })
+            assert res.status_code == 401
+            mock_cred.assert_called_once_with('01-131232-001', 'secret', '9')
+            mock_scraper.scrape_full_sync_atomic.assert_called_once_with(
+                '01-131232-001', 'secret', institute_id='9'
+            )
 
 
 if __name__ == '__main__':

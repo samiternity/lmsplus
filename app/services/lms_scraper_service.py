@@ -257,8 +257,8 @@ class LMSScraperService:
                 timeout = self.request_config['timeout'] * 2
                 endpoints = macro_endpoints(timeout, timeout)
                 
-                from app.routes.auth import get_institute_id_for_enrollment
-                target_inst = get_institute_id_for_enrollment(cms_username, fallback=getattr(cms_account, 'institute_id', '2'))
+                from app.routes.auth import resolve_institute_id
+                target_inst = resolve_institute_id(cms_username, getattr(cms_account, 'institute_id', None))
                 payload = {
                     "action": "lms_gateway",
                     "username": cms_username,
@@ -323,8 +323,8 @@ class LMSScraperService:
                             from app.utils.proxy_manager import get_proxy_manager
                             session.worker_url = get_proxy_manager().get_worker(account_id)
                             log_info(f"Assigned proxy worker: {session.worker_url} (Attempt {cms_attempt + 1})", account_id=account_id, operation="create_session")
-                            from app.routes.auth import get_institute_id_for_enrollment
-                            inst_id = get_institute_id_for_enrollment(cms_username, fallback=getattr(cms_account, 'institute_id', '2'))
+                            from app.routes.auth import resolve_institute_id
+                            inst_id = resolve_institute_id(cms_username, getattr(cms_account, 'institute_id', None))
                             if self._perform_cms_login(session, cms_username, cms_password, institute_id=inst_id):
                                 cms_login_success = True
                                 break
@@ -482,10 +482,8 @@ class LMSScraperService:
             
             log_debug("Successfully extracted form tokens", operation="cms_login")
             
-            from app.routes.auth import get_institute_id_for_enrollment
-            target_institute = institute_id
-            if not target_institute or (str(target_institute).strip() == '2' and username and not str(username).strip().startswith('02-')):
-                target_institute = get_institute_id_for_enrollment(username, fallback=str(target_institute) if target_institute else '2')
+            from app.routes.auth import resolve_institute_id
+            target_institute = resolve_institute_id(username, institute_id)
             login_data = {
                 '__LASTFOCUS': '',
                 '__EVENTTARGET': 'ctl00$BodyPH$btnLogin',

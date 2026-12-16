@@ -46,7 +46,7 @@ def add_account():
             logger.debug("Missing username or password")
             return jsonify({'error': 'CMS username and password are required.'}), 400
 
-        from app.routes.auth import ALLOWED_ENROLLMENT_REGEX, get_institute_id_for_enrollment
+        from app.routes.auth import ALLOWED_ENROLLMENT_REGEX, resolve_institute_id
         if not ALLOWED_ENROLLMENT_REGEX.match(cms_username.strip()):
             return jsonify({'error': 'Invalid enrollment format. Must follow Bahria format: XX-XXXXXX-XXX (prefix 01-15).'}), 400
         
@@ -55,9 +55,7 @@ def add_account():
             if account.cms_username == cms_username:
                 return jsonify({'error': 'This CMS account is already added.'}), 400
         
-        target_institute = request.form.get('institute_id')
-        if not target_institute or (str(target_institute).strip() == '2' and cms_username and not str(cms_username).strip().startswith('02-')):
-            target_institute = get_institute_id_for_enrollment(cms_username)
+        target_institute = resolve_institute_id(cms_username, request.form.get('institute_id'))
 
         # Verify CMS credentials
         from app.routes.auth import authenticate_with_cms

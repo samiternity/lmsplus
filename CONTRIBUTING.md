@@ -91,6 +91,25 @@ firebase deploy --config firebase.hosting.local.json --only hosting --project "$
 
 For browser push, use your own Firebase browser app settings and public VAPID key from the variables in [`.env.example`](.env.example). Verify token registration and delivery before relying on it. Cloud Tasks also needs a separate authentication check on a fresh installation.
 
+### Cloud Run image retention
+
+GitHub Actions and `scripts/deploy.sh` prune older untagged images as soon as
+Cloud Run is ready and the registry's `latest` tag points to the deployed digest.
+Both target only their service's image in the `cloud-run-source-deploy`
+repository in `us-central1`. Artifact Registry removes unreferenced storage
+layers on its daily schedule.
+
+The deployment identity needs `artifactregistry.dockerimages.list`,
+`artifactregistry.tags.get`, and `artifactregistry.versions.delete` on that
+repository. The preconfigured `roles/artifactregistry.repoAdmin` role includes
+these permissions and can be scoped to the repository. A cleanup error appears
+in the deployment log and allows the release to continue.
+
+To retry after a cleanup error, run `python3 scripts/prune_deployment_images.py
+testing` or `python3 scripts/prune_deployment_images.py production` with an
+authenticated Google Cloud CLI. Redeploying a removed digest from Artifact
+Registry requires a new build or a copy of the image.
+
 ### Private testing deployment
 
 The `unitrack-testing` deployment requires the GitHub `testing` environment secret

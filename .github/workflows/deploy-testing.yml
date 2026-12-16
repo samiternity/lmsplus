@@ -148,6 +148,10 @@ jobs:
       - name: Route traffic to the deployed revision
         run: gcloud run services update-traffic university-portal-test --project unitrack-testing --region us-central1 --to-latest
 
+      - name: Prune superseded Artifact Registry images
+        continue-on-error: true
+        run: python3 scripts/prune_deployment_images.py testing
+
       - name: Deploy Firebase Hosting
         uses: FirebaseExtended/action-hosting-deploy@v0
         with:
