@@ -19,6 +19,7 @@ def isolate_proxy_config(monkeypatch):
     for provider in ("WORKER", "SUPABASE", "NETLIFY", "VERCEL", "VAL_TOWN"):
         monkeypatch.delenv(f"LMS_{provider}_ORIGIN", raising=False)
         monkeypatch.delenv(f"LMS_{provider}_PROXY_KEY", raising=False)
+    monkeypatch.delenv("LMS_FILE_WORKER_ORIGIN", raising=False)
 
 
 def test_credentials_are_bound_to_configured_proxy_origin_and_path(monkeypatch):
@@ -95,3 +96,58 @@ def test_transparent_provider_test_keeps_atomic_login_and_browser_worker(monkeyp
     assert list(proxy_workers()) == ['https://vercel.example.test/api/proxy?url=']
     assert [x[0] for x in macro_endpoints(20, 25)] == ['Cloudflare', 'Supabase']
     assert file_worker_origin() == 'https://worker.example.test'
+
+
+def test_file_worker_origin_override_stays_isolated_from_scraping_key(monkeypatch):
+    from app.utils.proxy_transport import file_worker_origin, proxy_workers
+    monkeypatch.setenv("LMS_WORKER_ORIGIN", "https://worker.example.test")
+    monkeypatch.setenv("LMS_WORKER_PROXY_KEY", KEY.hex())
+    monkeypatch.setenv("LMS_FILE_WORKER_ORIGIN", "https://dl.example.test/")
+
+    assert file_worker_origin() == "https://dl.example.test"
+    assert list(proxy_workers()) == ["https://worker.example.test/?url="]
+    assert macro_endpoints(20, 25) == [("Cloudflare", "https://worker.example.test/?macro=true", 20)]
+
+    send = Mock()
+    with pytest.raises(ProxyConfigurationError):
+        proxy_request(send, "https://dl.example.test/?url=https%3A%2F%2Flms.bahria.edu.pk")
+    assert send.call_count == 0
+
+
+@pytest.mark.parametrize("invalid", [
+    "http://dl.example.test",
+    "https://dl.example.test/download",
+    "https://dl.example.test?foo=1",
+    "https://dl.example.test#frag",
+    "https://user@dl.example.test",
+    "https://dl.invalid",
+    "not-a-url",
+])
+def test_file_worker_origin_invalid_override_fails_closed(monkeypatch, invalid):
+    from app.utils.proxy_transport import file_worker_origin
+    monkeypatch.setenv("LMS_WORKER_ORIGIN", "https://worker.example.test")
+    monkeypatch.setenv("LMS_WORKER_PROXY_KEY", KEY.hex())
+    monkeypatch.setenv("LMS_FILE_WORKER_ORIGIN", invalid)
+
+    assert file_worker_origin() == ""
+
+
+def test_file_worker_origin_fallback_and_testing_provider_isolation(monkeypatch):
+    from app.utils.proxy_transport import file_worker_origin
+    monkeypatch.setenv("LMS_WORKER_ORIGIN", "https://worker.example.test")
+    monkeypatch.setenv("LMS_WORKER_PROXY_KEY", KEY.hex())
+    monkeypatch.setenv("LMS_SUPABASE_ORIGIN", "https://supabase.example.test")
+    monkeypatch.setenv("LMS_SUPABASE_PROXY_KEY", KEY.hex())
+    monkeypatch.setenv("LMS_TEST_PROXY_PROVIDER", "SUPABASE")
+
+    monkeypatch.setenv("LMS_FILE_WORKER_ORIGIN", "   ")
+    assert file_worker_origin() == "https://worker.example.test"
+
+    monkeypatch.setenv("LMS_FILE_WORKER_ORIGIN", "https://dl-test.example.test")
+    assert file_worker_origin() == "https://dl-test.example.test"
+
+    monkeypatch.setenv("APP_ENV", "local")
+    monkeypatch.setattr(config, "_config", None)
+    monkeypatch.delenv("LMS_FILE_WORKER_ORIGIN", raising=False)
+    monkeypatch.setenv("LMS_WORKER_ORIGIN", "http://127.0.0.1:8787")
+    assert file_worker_origin() == "http://127.0.0.1:8787"
