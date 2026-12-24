@@ -822,13 +822,6 @@ document.addEventListener('DOMContentLoaded', function () {
             ? escapeHtml(assignment.title)
             : 'Untitled Assignment';
 
-        // Context metadata: only clean deadline if present (no course code or assignment number badges)
-        let metaPills = '';
-        if (assignment && assignment.due_date) {
-            const timeStr = assignment.due_time ? ` ${assignment.due_time}` : '';
-            metaPills += `<span class="upload-context-pill"><i class="far fa-calendar-check"></i> Due: ${escapeHtml(assignment.due_date)}${escapeHtml(timeStr)}</span>`;
-        }
-
         // Modal Markup (native <dialog> with semantic <form> and accessible dropzone)
         const modalHtml = `
             <dialog id="uploadModal" class="upload-modal-dialog" closedby="any" aria-labelledby="uploadModalTitle">
@@ -849,7 +842,6 @@ document.addEventListener('DOMContentLoaded', function () {
                         <!-- Assignment Context -->
                         <div class="upload-context-bar">
                             <div class="upload-context-title">${safeTitle}</div>
-                            ${metaPills ? `<div class="upload-context-meta">${metaPills}</div>` : ''}
                         </div>
 
                         <!-- Inline Error Notice -->

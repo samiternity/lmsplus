@@ -4819,9 +4819,6 @@ dialog.upload-modal-dialog.is-closing::backdrop {
 .upload-context-bar {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 0.75rem;
-    flex-wrap: wrap;
 }
 
 .upload-context-title {
@@ -4830,36 +4827,6 @@ dialog.upload-modal-dialog.is-closing::backdrop {
     color: var(--text-primary);
     line-height: 1.4;
     word-break: break-word;
-}
-
-.upload-context-meta {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    flex-wrap: wrap;
-}
-
-.upload-context-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.4rem;
-    font-size: 0.75rem;
-    padding: 0.25rem 0.6rem;
-    border-radius: 999px;
-    background: var(--bg-secondary);
-    border: 1px solid var(--border-color);
-    color: var(--text-secondary);
-    font-weight: 500;
-    font-variant-numeric: tabular-nums;
-}
-
-[data-theme="dark"] .upload-context-pill {
-    border-color: rgba(148, 163, 184, 0.2);
-}
-
-.upload-context-pill i {
-    font-size: 0.72rem;
-    color: var(--text-muted);
 }
 
 /* File Picker Wrapper */
