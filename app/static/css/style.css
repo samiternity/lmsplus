@@ -4694,16 +4694,20 @@ dialog.upload-modal-dialog {
     inset: 0;
     margin: auto;
     padding: 0;
-    width: min(640px, calc(100vw - 2rem));
-    max-width: 640px;
+    width: min(620px, calc(100vw - 2rem));
+    max-width: 620px;
     max-height: calc(100dvh - 2rem);
     background: var(--bg-primary);
     color: var(--text-primary);
     border: 1px solid var(--border-color);
-    border-radius: 14px;
-    box-shadow: 0 24px 48px -16px rgba(15, 23, 42, 0.36);
+    border-radius: 16px;
+    box-shadow: 0 24px 56px -16px rgba(15, 23, 42, 0.34);
     overflow: hidden;
     flex-direction: column;
+}
+
+dialog.upload-modal-dialog:focus {
+    outline: none;
 }
 
 dialog.upload-modal-dialog[open] {
@@ -4716,7 +4720,7 @@ dialog.upload-modal-dialog:modal {
 }
 
 dialog.upload-modal-dialog::backdrop {
-    background: rgba(15, 23, 42, 0.68);
+    background: rgba(10, 15, 30, 0.72);
     backdrop-filter: blur(8px);
     -webkit-backdrop-filter: blur(8px);
     overflow: hidden;
@@ -4733,8 +4737,9 @@ dialog.upload-modal-dialog.is-closing::backdrop {
 }
 
 [data-theme="dark"] dialog.upload-modal-dialog {
-    border-color: rgba(148, 163, 184, 0.2);
-    box-shadow: 0 28px 56px -16px rgba(0, 0, 0, 0.65);
+    background: #0f172a;
+    border-color: rgba(148, 163, 184, 0.15);
+    box-shadow: 0 32px 64px -18px rgba(0, 0, 0, 0.72);
 }
 
 .upload-modal-form {
@@ -4757,17 +4762,19 @@ dialog.upload-modal-dialog.is-closing::backdrop {
 }
 
 .upload-modal-header {
-    padding: 1.25rem 1.5rem;
+    padding: 1.375rem 1.5rem 0.25rem;
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: space-between;
     gap: 1rem;
-    border-bottom: 1px solid var(--border-color);
-    background: var(--bg-primary);
+    background: transparent;
 }
 
-[data-theme="dark"] .upload-modal-header {
-    border-bottom-color: rgba(148, 163, 184, 0.14);
+.upload-modal-heading-group {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+    min-width: 0;
 }
 
 .upload-modal-title {
@@ -4777,6 +4784,19 @@ dialog.upload-modal-dialog.is-closing::backdrop {
     color: var(--text-primary);
     letter-spacing: -0.02em;
     line-height: 1.3;
+}
+
+.upload-context-title {
+    margin: 0;
+    font-size: 0.875rem;
+    font-weight: 400;
+    color: var(--text-secondary);
+    line-height: 1.4;
+    word-break: break-word;
+}
+
+[data-theme="dark"] .upload-context-title {
+    color: #94a3b8;
 }
 
 .upload-modal-close-btn {
@@ -4792,13 +4812,13 @@ dialog.upload-modal-dialog.is-closing::backdrop {
     justify-content: center;
     font-size: 0.95rem;
     flex-shrink: 0;
+    margin-top: -0.15rem;
     transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
 .upload-modal-close-btn:hover {
     background: var(--bg-secondary);
     color: var(--text-primary);
-    border-color: var(--border-color);
 }
 
 .upload-modal-close-btn:focus-visible {
@@ -4807,26 +4827,12 @@ dialog.upload-modal-dialog.is-closing::backdrop {
 }
 
 .upload-modal-body {
-    padding: 1.5rem;
+    padding: 1.125rem 1.5rem 1.25rem;
     display: flex;
     flex-direction: column;
-    gap: 1.125rem;
+    gap: 1rem;
     overflow-y: auto;
     overscroll-behavior: contain;
-}
-
-/* Context Header: Assignment Details */
-.upload-context-bar {
-    display: flex;
-    align-items: center;
-}
-
-.upload-context-title {
-    font-size: 0.9375rem;
-    font-weight: 600;
-    color: var(--text-primary);
-    line-height: 1.4;
-    word-break: break-word;
 }
 
 /* File Picker Wrapper */
@@ -4840,7 +4846,7 @@ dialog.upload-modal-dialog.is-closing::backdrop {
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    min-height: 240px;
+    min-height: 236px;
     border: 1.5px dashed #cbd5e1;
     border-radius: 12px;
     background: var(--bg-secondary);
@@ -4849,55 +4855,57 @@ dialog.upload-modal-dialog.is-closing::backdrop {
     cursor: pointer;
     transition: border-color 0.18s cubic-bezier(0.23, 1, 0.32, 1),
                 background-color 0.18s cubic-bezier(0.23, 1, 0.32, 1),
+                box-shadow 0.18s cubic-bezier(0.23, 1, 0.32, 1),
                 transform 0.15s cubic-bezier(0.23, 1, 0.32, 1);
     user-select: none;
 }
 
 [data-theme="dark"] .upload-dropzone {
-    background: rgba(30, 41, 59, 0.52);
-    border-color: rgba(148, 163, 184, 0.38);
+    background: rgba(30, 41, 59, 0.42);
+    border-color: rgba(148, 163, 184, 0.28);
 }
 
-.upload-dropzone:hover,
-.upload-file-input:focus-visible + .upload-dropzone {
-    border-color: var(--primary-color);
-    background: rgba(37, 99, 235, 0.04);
+.upload-dropzone:hover {
+    border-color: rgba(59, 130, 246, 0.65);
+    background: rgba(37, 99, 235, 0.035);
 }
 
-[data-theme="dark"] .upload-dropzone:hover,
-[data-theme="dark"] .upload-file-input:focus-visible + .upload-dropzone {
-    border-color: var(--primary-color);
-    background: rgba(59, 130, 246, 0.1);
+[data-theme="dark"] .upload-dropzone:hover {
+    border-color: rgba(96, 165, 250, 0.55);
+    background: rgba(30, 41, 59, 0.68);
 }
 
 .upload-file-input:focus-visible + .upload-dropzone {
-    outline: 2px solid var(--primary-color);
-    outline-offset: 2px;
+    border-style: solid;
+    border-color: var(--primary-color);
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.2);
 }
 
 dialog.upload-modal-dialog.is-drag-active .upload-dropzone,
 .upload-dropzone.dragover {
     border-color: var(--primary-color);
     border-style: solid;
-    background: rgba(37, 99, 235, 0.07);
-    transform: scale(1.005);
+    background: rgba(37, 99, 235, 0.06);
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.16);
+    transform: scale(1.004);
 }
 
 [data-theme="dark"] dialog.upload-modal-dialog.is-drag-active .upload-dropzone,
 [data-theme="dark"] .upload-dropzone.dragover {
-    background: rgba(59, 130, 246, 0.14);
+    background: rgba(59, 130, 246, 0.12);
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.2);
 }
 
 .upload-dropzone-icon-circle {
-    width: 52px;
-    height: 52px;
-    border-radius: 50%;
+    width: 48px;
+    height: 48px;
+    border-radius: 12px;
     background: var(--bg-primary);
-    border: 1px solid #cbd5e1;
+    border: 1px solid var(--border-color);
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    font-size: 1.2rem;
+    font-size: 1.125rem;
     color: var(--text-secondary);
     margin-bottom: 1rem;
     transition: transform 0.2s cubic-bezier(0.23, 1, 0.32, 1),
@@ -4907,22 +4915,24 @@ dialog.upload-modal-dialog.is-drag-active .upload-dropzone,
 }
 
 [data-theme="dark"] .upload-dropzone-icon-circle {
-    background: #0f172a;
-    border-color: rgba(148, 163, 184, 0.26);
+    background: rgba(15, 23, 42, 0.85);
+    border-color: rgba(148, 163, 184, 0.2);
+    color: #cbd5e1;
 }
 
 .upload-dropzone:hover .upload-dropzone-icon-circle,
 dialog.upload-modal-dialog.is-drag-active .upload-dropzone-icon-circle,
 .upload-dropzone.dragover .upload-dropzone-icon-circle {
     transform: translateY(-2px);
-    color: var(--primary-color);
-    border-color: var(--primary-color);
+    color: #60a5fa;
+    border-color: rgba(96, 165, 250, 0.45);
+    background: rgba(59, 130, 246, 0.1);
 }
 
 .upload-dropzone-prompt {
-    margin: 0 0 0.45rem 0;
+    margin: 0 0 0.4rem 0;
     font-weight: 500;
-    font-size: 0.95rem;
+    font-size: 0.9375rem;
     color: var(--text-primary);
     line-height: 1.4;
 }
@@ -4930,8 +4940,9 @@ dialog.upload-modal-dialog.is-drag-active .upload-dropzone-icon-circle,
 .upload-dropzone-browse {
     color: var(--primary-color);
     font-weight: 600;
-    text-decoration: underline;
-    text-underline-offset: 3px;
+    text-decoration: none;
+    border-bottom: 1px solid currentColor;
+    padding-bottom: 1px;
 }
 
 [data-theme="dark"] .upload-dropzone-browse {
@@ -4940,7 +4951,7 @@ dialog.upload-modal-dialog.is-drag-active .upload-dropzone-icon-circle,
 
 .upload-dropzone-hint {
     margin: 0;
-    font-size: 0.8125rem;
+    font-size: 0.8rem;
     color: var(--text-secondary);
     line-height: 1.45;
     font-variant-numeric: tabular-nums;
@@ -5277,17 +5288,17 @@ dialog.upload-modal-dialog.is-drag-active .upload-file-card {
 /* Footer & Buttons */
 .upload-modal-footer {
     border-top: 1px solid var(--border-color);
-    padding: 1rem 1.5rem;
+    padding: 0.95rem 1.5rem;
     display: flex;
     justify-content: flex-end;
     align-items: center;
-    gap: 0.75rem;
-    background: var(--bg-secondary);
+    gap: 0.625rem;
+    background: transparent;
 }
 
 [data-theme="dark"] .upload-modal-footer {
-    border-top-color: rgba(148, 163, 184, 0.14);
-    background: rgba(30, 41, 59, 0.55);
+    border-top-color: rgba(148, 163, 184, 0.12);
+    background: rgba(15, 23, 42, 0.6);
 }
 
 .upload-modal-btn {

@@ -824,14 +824,17 @@ document.addEventListener('DOMContentLoaded', function () {
 
         // Modal Markup (native <dialog> with semantic <form> and accessible dropzone)
         const modalHtml = `
-            <dialog id="uploadModal" class="upload-modal-dialog" closedby="any" aria-labelledby="uploadModalTitle">
+            <dialog id="uploadModal" class="upload-modal-dialog" tabindex="-1" closedby="any" aria-labelledby="uploadModalTitle">
                 <!-- Hairline progress bar (fills during upload) -->
                 <div id="uploadHairlineProgress" class="upload-modal-hairline" aria-hidden="true"></div>
 
                 <form id="uploadAssignmentForm" class="upload-modal-form" novalidate>
                     <!-- Header -->
                     <div class="upload-modal-header">
-                        <h1 id="uploadModalTitle" class="upload-modal-title">Submit Assignment</h1>
+                        <div class="upload-modal-heading-group">
+                            <h1 id="uploadModalTitle" class="upload-modal-title">Submit Assignment</h1>
+                            <p class="upload-context-title">${safeTitle}</p>
+                        </div>
                         <button type="button" class="upload-modal-close-btn" id="uploadModalCloseBtn" aria-label="Close dialog">
                             <i class="fas fa-xmark" aria-hidden="true"></i>
                         </button>
@@ -839,11 +842,6 @@ document.addEventListener('DOMContentLoaded', function () {
 
                     <!-- Body -->
                     <div class="upload-modal-body">
-                        <!-- Assignment Context -->
-                        <div class="upload-context-bar">
-                            <div class="upload-context-title">${safeTitle}</div>
-                        </div>
-
                         <!-- Inline Error Notice -->
                         <div id="uploadErrorAlert" class="upload-error-alert" role="alert" aria-live="assertive">
                             <i class="fas fa-circle-exclamation" aria-hidden="true"></i>
@@ -859,7 +857,6 @@ document.addEventListener('DOMContentLoaded', function () {
                                 class="upload-file-input upload-modal-visually-hidden"
                                 accept=".pdf,.doc,.docx,.xls,.xlsx,.zip"
                                 aria-describedby="uploadDropzoneHint uploadErrorText"
-                                autofocus
                             >
 
                             <!-- Empty Dropzone -->
@@ -971,6 +968,7 @@ document.addEventListener('DOMContentLoaded', function () {
         const modal = document.getElementById('uploadModal');
         if (modal && typeof modal.showModal === 'function') {
             modal.showModal();
+            modal.focus({ preventScroll: true });
         }
 
         // Wire up dropzone and interactive controls
