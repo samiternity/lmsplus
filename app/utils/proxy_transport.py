@@ -43,17 +43,24 @@ def _origin(value):
     return f"{parsed.scheme}://{display_host}{suffix}"
 
 
+def _valid_origin(value):
+    origin = _origin(value)
+    if not origin:
+        return None
+    parsed = urlsplit(value)
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment or parsed.hostname.endswith(".invalid"):
+        return None
+    return origin
+
+
 def _configured():
     for provider, path, weight in PROVIDERS:
         if get_config().is_local and provider != "WORKER":
             continue
         value = os.environ.get(f"LMS_{provider}_ORIGIN", "").strip()
-        origin = _origin(value)
+        origin = _valid_origin(value)
         key = os.environ.get(f"LMS_{provider}_PROXY_KEY", "")
         if not origin or not re.fullmatch(r"[0-9a-fA-F]{64}", key):
-            continue
-        parsed = urlsplit(value)
-        if parsed.path not in ("", "/") or parsed.query or parsed.fragment or parsed.hostname.endswith(".invalid"):
             continue
         yield provider, origin, path, weight, key
 
@@ -73,6 +80,9 @@ def proxy_workers():
 
 
 def file_worker_origin():
+    override = os.environ.get("LMS_FILE_WORKER_ORIGIN", "").strip()
+    if override:
+        return _valid_origin(override) or ""
     return next((origin for provider, origin, _, _, _ in _configured() if provider == "WORKER"), "")
 
 

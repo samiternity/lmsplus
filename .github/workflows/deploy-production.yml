@@ -67,11 +67,12 @@ jobs:
       - name: Check required proxy configuration
         env:
           WORKER_ORIGIN: ${{ vars.PROD_LMS_WORKER_ORIGIN }}
+          FILE_WORKER_ORIGIN: ${{ vars.PROD_LMS_FILE_WORKER_ORIGIN }}
           WORKER_KEY: ${{ secrets.PROD_LMS_WORKER_PROXY_KEY }}
           FILE_KEY: ${{ secrets.DOWNLOAD_ENCRYPTION_KEY }}
         run: |
-          if [[ ! "$WORKER_ORIGIN" =~ ^https://[^/[:space:]?#@]+/?$ || ! "$WORKER_KEY" =~ ^[a-fA-F0-9]{64}$ || ! "$FILE_KEY" =~ ^[a-fA-F0-9]{64}$ ]]; then
-            echo 'Configure the Worker HTTPS origin and both 32-byte hexadecimal proxy and file keys before deploying.' >&2
+          if [[ ! "$WORKER_ORIGIN" =~ ^https://[^/[:space:]?#@]+/?$ || ! "$FILE_WORKER_ORIGIN" =~ ^https://[^/[:space:]?#@]+/?$ || ! "$WORKER_KEY" =~ ^[a-fA-F0-9]{64}$ || ! "$FILE_KEY" =~ ^[a-fA-F0-9]{64}$ ]]; then
+            echo 'Configure both Worker HTTPS origins (proxy and file) and both 32-byte hexadecimal proxy and file keys before deploying.' >&2
             exit 1
           fi
 
@@ -89,6 +90,7 @@ jobs:
           env_vars: |
             APP_ENV=production
             LMS_WORKER_ORIGIN=${{ vars.PROD_LMS_WORKER_ORIGIN }}
+            LMS_FILE_WORKER_ORIGIN=${{ vars.PROD_LMS_FILE_WORKER_ORIGIN }}
             LMS_WORKER_PROXY_KEY=${{ secrets.PROD_LMS_WORKER_PROXY_KEY }}
             LMS_SUPABASE_ORIGIN=${{ vars.PROD_LMS_SUPABASE_ORIGIN }}
             LMS_SUPABASE_PROXY_KEY=${{ secrets.PROD_LMS_SUPABASE_PROXY_KEY }}

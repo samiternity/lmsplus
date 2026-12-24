@@ -822,64 +822,61 @@ document.addEventListener('DOMContentLoaded', function () {
             ? escapeHtml(assignment.title)
             : 'Untitled Assignment';
 
-        // Context metadata: only clean deadline if present (no course code or assignment number badges)
-        let metaPills = '';
-        if (assignment && assignment.due_date) {
-            const timeStr = assignment.due_time ? ` ${assignment.due_time}` : '';
-            metaPills += `<span class="upload-context-pill"><i class="far fa-calendar-check"></i> Due: ${escapeHtml(assignment.due_date)}${escapeHtml(timeStr)}</span>`;
-        }
-
-        // Modal Markup
+        // Modal Markup (native <dialog> with semantic <form> and accessible dropzone)
         const modalHtml = `
-            <div class="upload-modal-overlay" id="uploadModal" role="dialog" aria-modal="true" aria-labelledby="uploadModalTitle">
-                <div class="upload-modal-dialog">
-                    
-                    <!-- Hairline progress bar (fills during upload) -->
-                    <div id="uploadHairlineProgress" class="upload-modal-hairline"></div>
+            <dialog id="uploadModal" class="upload-modal-dialog" tabindex="-1" closedby="any" aria-labelledby="uploadModalTitle">
+                <!-- Hairline progress bar (fills during upload) -->
+                <div id="uploadHairlineProgress" class="upload-modal-hairline" aria-hidden="true"></div>
 
+                <form id="uploadAssignmentForm" class="upload-modal-form" novalidate>
                     <!-- Header -->
                     <div class="upload-modal-header">
-                        <h3 id="uploadModalTitle" class="upload-modal-title">Submit Assignment</h3>
-                        <button type="button" class="upload-modal-close-btn" id="uploadModalCloseBtn" onclick="closeUploadModal()" aria-label="Close dialog">
-                            <i class="fas fa-xmark"></i>
+                        <div class="upload-modal-heading-group">
+                            <h1 id="uploadModalTitle" class="upload-modal-title">Submit Assignment</h1>
+                            <p class="upload-context-title">${safeTitle}</p>
+                        </div>
+                        <button type="button" class="upload-modal-close-btn" id="uploadModalCloseBtn" aria-label="Close dialog">
+                            <i class="fas fa-xmark" aria-hidden="true"></i>
                         </button>
                     </div>
 
                     <!-- Body -->
                     <div class="upload-modal-body">
-                        
-                        <!-- Assignment Context -->
-                        <div class="upload-context-bar">
-                            <div class="upload-context-title">${safeTitle}</div>
-                            ${metaPills ? `<div class="upload-context-meta">${metaPills}</div>` : ''}
-                        </div>
-
                         <!-- Inline Error Notice -->
-                        <div id="uploadErrorAlert" class="upload-error-alert" role="alert">
-                            <i class="fas fa-circle-exclamation"></i>
+                        <div id="uploadErrorAlert" class="upload-error-alert" role="alert" aria-live="assertive">
+                            <i class="fas fa-circle-exclamation" aria-hidden="true"></i>
                             <span id="uploadErrorText" style="flex: 1;"></span>
                         </div>
 
                         <!-- Solution File Picker -->
-                        <div>
-                            <input type="file" id="assignmentFile" accept=".pdf,.doc,.docx,.xls,.xlsx,.zip" style="display: none;">
+                        <div class="upload-picker-region">
+                            <input
+                                type="file"
+                                id="assignmentFile"
+                                name="assignmentSubmissionFile"
+                                class="upload-file-input upload-modal-visually-hidden"
+                                accept=".pdf,.doc,.docx,.xls,.xlsx,.zip"
+                                aria-describedby="uploadDropzoneHint uploadErrorText"
+                            >
 
                             <!-- Empty Dropzone -->
-                            <div id="dropzoneContainer" class="upload-dropzone" tabindex="0" role="button" aria-label="Click or drop file to upload">
-                                <div class="upload-dropzone-icon-circle">
+                            <label id="dropzoneContainer" for="assignmentFile" class="upload-dropzone">
+                                <span class="upload-dropzone-icon-circle" aria-hidden="true">
                                     <i class="fas fa-arrow-up-from-bracket"></i>
-                                </div>
-                                <p class="upload-dropzone-prompt">
-                                    Choose file or drag &amp; drop
-                                </p>
-                                <p class="upload-dropzone-hint">PDF, Word, Excel, or ZIP • Max 15 MB</p>
-                            </div>
+                                </span>
+                                <span id="dropzonePromptText" class="upload-dropzone-prompt">
+                                    Drop your file here, or <span class="upload-dropzone-browse">browse files</span>
+                                </span>
+                                <span id="uploadDropzoneHint" class="upload-dropzone-hint">
+                                    PDF, DOC, DOCX, XLS, XLSX, or ZIP &middot; Max 15 MB
+                                </span>
+                            </label>
 
-                            <!-- Selected File Card -->
+                            <!-- Selected File Panel -->
                             <div id="selectedFileCard" class="upload-file-card" style="display: none;">
                                 <div class="upload-file-row">
                                     <div class="upload-file-main">
-                                        <div id="fileTypeIconBox" class="upload-file-icon-box">
+                                        <div id="fileTypeIconBox" class="upload-file-icon-box" aria-hidden="true">
                                             <i class="fas fa-file-lines"></i>
                                         </div>
                                         <div class="upload-file-details">
@@ -887,23 +884,31 @@ document.addEventListener('DOMContentLoaded', function () {
                                             <div id="filePreviewSize" class="upload-file-size">0 KB</div>
                                         </div>
                                     </div>
-                                    <div class="upload-file-actions">
-                                        <button type="button" id="removeFileBtn" class="upload-action-btn" title="Remove file" aria-label="Remove file">
-                                            <i class="fas fa-xmark"></i>
+                                    <div id="selectedFileActions" class="upload-file-actions">
+                                        <button type="button" id="replaceFileBtn" class="upload-replace-btn">
+                                            <i class="fas fa-arrows-rotate" aria-hidden="true"></i>
+                                            <span>Replace</span>
+                                        </button>
+                                        <button type="button" id="removeFileBtn" class="upload-action-btn" title="Remove file" aria-label="Remove selected file">
+                                            <i class="fas fa-xmark" aria-hidden="true"></i>
                                         </button>
                                     </div>
                                 </div>
+
+                                <p id="replaceFileHint" class="upload-file-replace-hint">
+                                    Drop another file anywhere in this window to replace
+                                </p>
 
                                 <!-- Live Upload Progress Tracking (shown during upload) -->
                                 <div id="uploadProgressSection" class="upload-progress-container" style="display: none;">
                                     <div class="upload-progress-track">
                                         <div id="uploadProgressBarFill" class="upload-progress-fill"></div>
                                     </div>
-                                    <div class="upload-progress-meta">
+                                    <div class="upload-progress-meta" role="status" aria-live="polite">
                                         <span id="uploadStatusLabel">
-                                            <span class="upload-pulse-dot"></span> Uploading...
+                                            <span class="upload-pulse-dot" aria-hidden="true"></span> Uploading...
                                         </span>
-                                        <span id="uploadBytesCounter">0 KB / 0 KB • 0%</span>
+                                        <span id="uploadBytesCounter">0 KB / 0 KB &middot; 0%</span>
                                     </div>
                                 </div>
                             </div>
@@ -911,51 +916,80 @@ document.addEventListener('DOMContentLoaded', function () {
 
                         ${!isProduction ? `
                         <!-- Dev IDOR Override Section -->
-                        <div style="padding-top: 0.875rem; border-top: 1px solid var(--border-color);">
-                            <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.35rem;">
-                                <label for="testStudentId" style="margin: 0; font-size: 0.75rem; font-weight: 500; color: var(--text-muted); cursor: pointer;">
-                                    Override Student ID
-                                </label>
-                                <span style="font-size: 0.65rem; background: rgba(245, 158, 11, 0.12); color: var(--warning-color); padding: 1px 5px; border-radius: 4px; font-weight: 600; text-transform: uppercase;">Dev</span>
+                        <details class="upload-dev-disclosure">
+                            <summary class="upload-dev-summary">
+                                <span class="upload-dev-summary-left">
+                                    <i class="fas fa-chevron-right upload-dev-chevron" aria-hidden="true"></i>
+                                    <span>Developer options</span>
+                                </span>
+                                <span class="upload-dev-badge">Dev</span>
+                            </summary>
+                            <div class="upload-dev-fields">
+                                <label for="testStudentId" class="upload-dev-label">Override Student ID</label>
+                                <input
+                                    type="text"
+                                    id="testStudentId"
+                                    name="testStudentId"
+                                    class="upload-dev-input"
+                                    placeholder="Base64 ID (leave blank for default)"
+                                    autocorrect="off"
+                                    autocapitalize="none"
+                                    spellcheck="false"
+                                >
                             </div>
-                            <input type="text" id="testStudentId" class="upload-dev-input" placeholder="Base64 ID (leave blank for default)">
-                        </div>
+                        </details>
                         ` : ''}
                     </div>
 
                     <!-- Footer -->
                     <div class="upload-modal-footer">
-                        <button type="button" id="cancelUploadBtn" class="upload-modal-btn upload-btn-secondary" onclick="closeUploadModal()">Cancel</button>
-                        <button type="button" id="submitAssignmentBtn" class="upload-modal-btn upload-btn-primary" onclick="uploadAssignment(window.currentUploadAssignment)">
-                            <i class="fas fa-arrow-up-from-bracket"></i>
+                        <button type="button" id="cancelUploadBtn" class="upload-modal-btn upload-btn-secondary">Cancel</button>
+                        <button type="submit" id="submitAssignmentBtn" class="upload-modal-btn upload-btn-primary">
+                            <i class="fas fa-arrow-up-from-bracket" aria-hidden="true"></i>
                             <span id="submitBtnText">Submit Assignment</span>
                         </button>
                     </div>
-                </div>
-            </div>
+                </form>
+            </dialog>
         `;
 
         // Remove existing modal if any
         const existingModal = document.getElementById('uploadModal');
         if (existingModal) {
+            if (typeof existingModal.close === 'function' && existingModal.open) {
+                existingModal.close();
+            }
             existingModal.remove();
         }
 
-        // Add modal to body
+        // Add modal to body and open in top layer
         document.body.insertAdjacentHTML('beforeend', modalHtml);
 
-        // Prevent body scroll
-        document.body.style.overflow = 'hidden';
+        const modal = document.getElementById('uploadModal');
+        if (modal && typeof modal.showModal === 'function') {
+            modal.showModal();
+            modal.focus({ preventScroll: true });
+        }
 
         // Wire up dropzone and interactive controls
-        const modal = document.getElementById('uploadModal');
+        const uploadForm = document.getElementById('uploadAssignmentForm');
+        const closeBtn = document.getElementById('uploadModalCloseBtn');
+        const cancelBtn = document.getElementById('cancelUploadBtn');
         const fileInput = document.getElementById('assignmentFile');
         const dropzone = document.getElementById('dropzoneContainer');
+        const dropzonePromptText = document.getElementById('dropzonePromptText');
         const selectedCard = document.getElementById('selectedFileCard');
         const filePreviewName = document.getElementById('filePreviewName');
         const filePreviewSize = document.getElementById('filePreviewSize');
         const fileTypeIconBox = document.getElementById('fileTypeIconBox');
+        const replaceFileBtn = document.getElementById('replaceFileBtn');
         const removeFileBtn = document.getElementById('removeFileBtn');
+        const replaceFileHint = document.getElementById('replaceFileHint');
+        const errorAlert = document.getElementById('uploadErrorAlert');
+        const errorText = document.getElementById('uploadErrorText');
+
+        const defaultDropzonePromptHtml = 'Drop your file here, or <span class="upload-dropzone-browse">browse files</span>';
+        const defaultReplaceHintText = 'Drop another file anywhere in this window to replace';
 
         function formatBytes(bytes) {
             if (bytes === 0) return '0 Bytes';
@@ -968,31 +1002,75 @@ document.addEventListener('DOMContentLoaded', function () {
         function getFileTypeTheme(filename) {
             const ext = filename.split('.').pop().toLowerCase();
             if (ext === 'pdf') {
-                return { icon: 'fas fa-file-pdf', color: '#ef4444', bg: 'rgba(239, 68, 68, 0.1)' };
+                return { icon: 'fas fa-file-pdf', color: '#ef4444', bg: 'rgba(239, 68, 68, 0.12)', label: 'PDF' };
             }
             if (['doc', 'docx'].includes(ext)) {
-                return { icon: 'fas fa-file-word', color: '#2563eb', bg: 'rgba(37, 99, 235, 0.1)' };
+                return { icon: 'fas fa-file-word', color: '#3b82f6', bg: 'rgba(59, 130, 246, 0.12)', label: ext.toUpperCase() };
             }
             if (['xls', 'xlsx'].includes(ext)) {
-                return { icon: 'fas fa-file-excel', color: '#10b981', bg: 'rgba(16, 185, 129, 0.1)' };
+                return { icon: 'fas fa-file-excel', color: '#10b981', bg: 'rgba(16, 185, 129, 0.12)', label: ext.toUpperCase() };
             }
             if (['zip', 'rar'].includes(ext)) {
-                return { icon: 'fas fa-file-zipper', color: '#f59e0b', bg: 'rgba(245, 158, 11, 0.1)' };
+                return { icon: 'fas fa-file-zipper', color: '#f59e0b', bg: 'rgba(245, 158, 11, 0.12)', label: ext.toUpperCase() };
             }
-            return { icon: 'fas fa-file-lines', color: 'var(--primary-color)', bg: 'rgba(37, 99, 235, 0.08)' };
+            return { icon: 'fas fa-file-lines', color: 'var(--primary-color)', bg: 'rgba(59, 130, 246, 0.1)', label: 'FILE' };
+        }
+
+        function showSelectionError(msg) {
+            if (errorAlert && errorText) {
+                errorText.textContent = msg;
+                errorAlert.style.display = 'flex';
+            }
+            if (fileInput) fileInput.setAttribute('aria-invalid', 'true');
+            const shakeTarget = (selectedCard && selectedCard.style.display !== 'none') ? selectedCard : dropzone;
+            if (shakeTarget) {
+                shakeTarget.classList.remove('upload-shake');
+                void shakeTarget.offsetWidth;
+                shakeTarget.classList.add('upload-shake');
+                setTimeout(() => shakeTarget.classList.remove('upload-shake'), 320);
+            }
+        }
+
+        function clearSelectionError() {
+            if (errorAlert) errorAlert.style.display = 'none';
+            if (fileInput) fileInput.removeAttribute('aria-invalid');
+        }
+
+        function validateCandidateFile(file) {
+            const maxSize = ASSIGNMENT_UPLOAD_MAX_SIZE;
+            if (file.size > maxSize) {
+                return `File is ${formatBytes(file.size)} — maximum allowed size is 15 MB. Compress or pick a smaller file.`;
+            }
+            const allowedExtensions = ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'zip'];
+            const ext = file.name.toLowerCase().split('.').pop();
+            if (!allowedExtensions.includes(ext)) {
+                return 'Unsupported file type. Choose a PDF, DOC, DOCX, XLS, XLSX, or ZIP file.';
+            }
+            const specialChars = /[#$%^&*()+=\[\]{};':"\\|<>?]/;
+            if (specialChars.test(file.name)) {
+                return 'Filename contains special symbols (#, $, %, etc.). Rename the file and try again.';
+            }
+            return null;
         }
 
         function setChosenFile(file) {
             if (!file) {
-                dropzone.style.display = 'block';
+                dropzone.style.display = 'flex';
                 selectedCard.style.display = 'none';
                 return;
             }
+            const validationError = validateCandidateFile(file);
+            if (validationError) {
+                fileInput.value = '';
+                showSelectionError(validationError);
+                return;
+            }
+
+            clearSelectionError();
             filePreviewName.textContent = file.name;
             filePreviewName.title = file.name;
-            filePreviewSize.textContent = formatBytes(file.size);
-            
             const theme = getFileTypeTheme(file.name);
+            filePreviewSize.textContent = `${theme.label} · ${formatBytes(file.size)}`;
             fileTypeIconBox.innerHTML = `<i class="${theme.icon}"></i>`;
             fileTypeIconBox.style.color = theme.color;
             fileTypeIconBox.style.background = theme.bg;
@@ -1001,16 +1079,33 @@ document.addEventListener('DOMContentLoaded', function () {
             selectedCard.style.display = 'flex';
         }
 
-        // Dropzone & File actions
-        if (dropzone && fileInput) {
-            dropzone.addEventListener('click', () => fileInput.click());
-            dropzone.addEventListener('keydown', (e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    fileInput.click();
-                }
-            });
+        function setDragVisual(active) {
+            if (!modal || modal.dataset.uploading === 'true') return;
+            modal.classList.toggle('is-drag-active', active);
+            if (dropzone) dropzone.classList.toggle('dragover', active);
+            if (dropzonePromptText) {
+                dropzonePromptText.innerHTML = active
+                    ? 'Release to attach file'
+                    : defaultDropzonePromptHtml;
+            }
+            if (replaceFileHint) {
+                replaceFileHint.textContent = active
+                    ? 'Release to replace the current file'
+                    : defaultReplaceHintText;
+            }
+        }
 
+        if (closeBtn) closeBtn.addEventListener('click', () => closeUploadModal());
+        if (cancelBtn) cancelBtn.addEventListener('click', () => closeUploadModal());
+        if (uploadForm) {
+            uploadForm.addEventListener('submit', (e) => {
+                e.preventDefault();
+                uploadAssignment(window.currentUploadAssignment);
+            });
+        }
+
+        // File input and Replace/Remove controls
+        if (dropzone && fileInput) {
             fileInput.addEventListener('change', function() {
                 if (fileInput.files && fileInput.files[0]) {
                     setChosenFile(fileInput.files[0]);
@@ -1019,100 +1114,116 @@ document.addEventListener('DOMContentLoaded', function () {
                 }
             });
 
+            if (replaceFileBtn) {
+                replaceFileBtn.addEventListener('click', () => {
+                    if (modal && modal.dataset.uploading === 'true') return;
+                    fileInput.click();
+                });
+            }
+
             if (removeFileBtn) {
                 removeFileBtn.addEventListener('click', (e) => {
                     e.stopPropagation();
+                    if (modal && modal.dataset.uploading === 'true') return;
                     fileInput.value = '';
+                    clearSelectionError();
                     setChosenFile(null);
+                    fileInput.focus();
                 });
             }
 
-            // Drag & Drop handlers for dropzone
-            ['dragenter', 'dragover'].forEach(eventName => {
-                dropzone.addEventListener(eventName, (e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    dropzone.classList.add('dragover');
-                });
+            // Whole-dialog drag-and-drop with depth counter (prevents child-element flicker)
+            let dragDepth = 0;
+            const hasFiles = (e) => Array.from(e.dataTransfer?.types || []).includes('Files');
+
+            modal.addEventListener('dragenter', (e) => {
+                if (modal.dataset.uploading === 'true' || !hasFiles(e)) return;
+                e.preventDefault();
+                dragDepth += 1;
+                setDragVisual(true);
             });
 
-            ['dragleave', 'drop'].forEach(eventName => {
-                dropzone.addEventListener(eventName, (e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    dropzone.classList.remove('dragover');
-                });
+            modal.addEventListener('dragover', (e) => {
+                if (modal.dataset.uploading === 'true' || !hasFiles(e)) return;
+                e.preventDefault();
+                if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
             });
 
-            dropzone.addEventListener('drop', (e) => {
-                if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
-                    fileInput.files = e.dataTransfer.files;
-                    setChosenFile(e.dataTransfer.files[0]);
-                }
+            modal.addEventListener('dragleave', (e) => {
+                if (!hasFiles(e)) return;
+                e.preventDefault();
+                dragDepth = Math.max(0, dragDepth - 1);
+                if (dragDepth === 0) setDragVisual(false);
             });
 
-            // Also support drag-and-drop replacement directly onto the selected card
-            ['dragenter', 'dragover'].forEach(eventName => {
-                selectedCard.addEventListener(eventName, (e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    selectedCard.style.borderColor = 'var(--primary-color)';
-                });
-            });
-
-            ['dragleave', 'drop'].forEach(eventName => {
-                selectedCard.addEventListener(eventName, (e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    selectedCard.style.borderColor = '';
-                });
-            });
-
-            selectedCard.addEventListener('drop', (e) => {
-                if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
-                    fileInput.files = e.dataTransfer.files;
-                    setChosenFile(e.dataTransfer.files[0]);
+            modal.addEventListener('drop', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                dragDepth = 0;
+                setDragVisual(false);
+                if (modal.dataset.uploading === 'true') return;
+                const droppedFiles = e.dataTransfer?.files;
+                if (droppedFiles && droppedFiles.length) {
+                    const dt = new DataTransfer();
+                    dt.items.add(droppedFiles[0]);
+                    fileInput.files = dt.files;
+                    setChosenFile(droppedFiles[0]);
                 }
             });
         }
 
-        // Close on backdrop click (if not uploading)
+        // Prevent Esc / back dismissal while uploading; clean up DOM on native close
         if (modal) {
-            modal.addEventListener('click', function(e) {
-                if (e.target === modal && modal.dataset.uploading !== 'true') {
-                    closeUploadModal();
+            modal.addEventListener('cancel', (e) => {
+                if (modal.dataset.uploading === 'true') {
+                    e.preventDefault();
                 }
             });
-        }
 
-        // Close on Escape key (if not uploading)
-        const onModalKeyDown = function(e) {
-            if (e.key === 'Escape') {
-                const activeModal = document.getElementById('uploadModal');
-                if (activeModal && activeModal.dataset.uploading !== 'true') {
-                    closeUploadModal();
-                    document.removeEventListener('keydown', onModalKeyDown);
-                }
+            modal.addEventListener('close', () => {
+                modal.returnValue = '';
+                modal.remove();
+            });
+
+            // Safari fallback for closedby="any" (pointerdown + pointerup outside dialog rect)
+            if (!('closedBy' in HTMLDialogElement.prototype)) {
+                const isOutside = (e) => {
+                    const r = modal.getBoundingClientRect();
+                    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+                };
+                let pressedOutside = false;
+                modal.addEventListener('pointerdown', (e) => {
+                    pressedOutside = modal.dataset.uploading !== 'true' && isOutside(e);
+                });
+                modal.addEventListener('pointerup', (e) => {
+                    if (pressedOutside && modal.dataset.uploading !== 'true' && isOutside(e)) {
+                        closeUploadModal();
+                    }
+                    pressedOutside = false;
+                });
             }
-        };
-        document.addEventListener('keydown', onModalKeyDown);
+        }
     }
 
     // Make functions globally accessible
     window.closeUploadModal = function () {
         const modal = document.getElementById('uploadModal');
-        if (!modal || modal.dataset.uploading === 'true') return;
-        
-        const dialog = modal.querySelector('.upload-modal-dialog');
-        modal.style.animation = 'modalOverlayFadeOut 0.15s cubic-bezier(0.16, 1, 0.3, 1) forwards';
-        if (dialog) {
-            dialog.style.animation = 'modalDialogSlideDown 0.15s cubic-bezier(0.16, 1, 0.3, 1) forwards';
+        if (!modal || modal.dataset.uploading === 'true' || modal.classList.contains('is-closing')) return;
+
+        modal.classList.add('is-closing');
+        const prefersReduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        const finishClose = () => {
+            if (typeof modal.close === 'function' && modal.open) {
+                modal.close();
+            } else {
+                modal.remove();
+            }
+        };
+        if (prefersReduced) {
+            finishClose();
+        } else {
+            setTimeout(finishClose, 140);
         }
-        setTimeout(() => {
-            modal.remove();
-            // Restore body scroll
-            document.body.style.overflow = '';
-        }, 140);
     };
 
     function showDeleteModal(assignment) {
@@ -1203,7 +1314,9 @@ document.addEventListener('DOMContentLoaded', function () {
         const submitBtn = document.getElementById('submitAssignmentBtn');
         const cancelBtn = document.getElementById('cancelUploadBtn');
         const closeBtn = document.getElementById('uploadModalCloseBtn');
+        const replaceBtn = document.getElementById('replaceFileBtn');
         const removeBtn = document.getElementById('removeFileBtn');
+        const replaceHint = document.getElementById('replaceFileHint');
 
         if (!fileInput) {
             console.error('File input not found');
@@ -1266,13 +1379,18 @@ document.addEventListener('DOMContentLoaded', function () {
         if (errorAlert) errorAlert.style.display = 'none';
 
         // Lock modal into active uploading state
-        if (modal) modal.dataset.uploading = 'true';
+        if (modal) {
+            modal.dataset.uploading = 'true';
+            modal.setAttribute('closedby', 'none');
+        }
         if (closeBtn) closeBtn.style.display = 'none';
         if (cancelBtn) {
             cancelBtn.disabled = true;
             cancelBtn.style.display = 'none';
         }
+        if (replaceBtn) replaceBtn.style.display = 'none';
         if (removeBtn) removeBtn.style.display = 'none';
+        if (replaceHint) replaceHint.style.display = 'none';
 
         if (hairline) {
             hairline.style.opacity = '1';
@@ -1298,13 +1416,18 @@ document.addEventListener('DOMContentLoaded', function () {
         }
 
         function restoreFormOnError(msg) {
-            if (modal) modal.dataset.uploading = 'false';
+            if (modal) {
+                modal.dataset.uploading = 'false';
+                modal.setAttribute('closedby', 'any');
+            }
             if (closeBtn) closeBtn.style.display = '';
             if (cancelBtn) {
                 cancelBtn.disabled = false;
                 cancelBtn.style.display = '';
             }
+            if (replaceBtn) replaceBtn.style.display = '';
             if (removeBtn) removeBtn.style.display = '';
+            if (replaceHint) replaceHint.style.display = '';
 
             if (hairline) {
                 hairline.style.opacity = '0';
