@@ -2,8 +2,10 @@
 import os
 import json
 import pickle
+import threading
+import time
 from datetime import datetime, timedelta
-from typing import Dict, Optional, Any
+from typing import Dict, Optional, Any, Tuple
 import logging
 from app.models.account import account_manager
 from app.models.lms_models import LMSCredentials
@@ -16,11 +18,65 @@ class LMSSessionManager:
     Manages LMS session cookies with secure storage and automatic cleanup.
     Handles session persistence, expiration, and cleanup operations.
     """
-    
+
+    # Short-TTL process-local cache to avoid repeated Firestore reads for the same account
+    # across concurrent or sequential requests within a single Cloud Run instance.
+    # Keyed by (session_data_path, account_id) so isolated test paths never collide.
+    _mem_cache: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
+    _mem_cache_lock = threading.Lock()
+    _MEM_CACHE_TTL_SECONDS = 60.0
+
     def __init__(self):
         self.session_timeout = timedelta(hours=2)  # Default session timeout
         self.cleanup_interval = timedelta(hours=24)  # Cleanup old sessions daily
         self.max_session_age = timedelta(days=7)  # Maximum age for session files
+
+    def _cache_key(self, account_id: str) -> Tuple[str, str]:
+        return (self._get_session_data_path(account_id), account_id)
+
+    def _get_mem_cached(self, account_id: str) -> Optional[Dict[str, Any]]:
+        key = self._cache_key(account_id)
+        with self._mem_cache_lock:
+            entry = self._mem_cache.get(key)
+            if not entry:
+                return None
+            cached_at, data = entry
+            if (time.monotonic() - cached_at) >= self._MEM_CACHE_TTL_SECONDS:
+                self._mem_cache.pop(key, None)
+                return None
+            return dict(data)
+
+    def _set_mem_cached(self, account_id: str, session_data: Dict[str, Any]) -> None:
+        key = self._cache_key(account_id)
+        with self._mem_cache_lock:
+            self._mem_cache[key] = (time.monotonic(), dict(session_data))
+
+    def _evict_mem_cached(self, account_id: str) -> None:
+        key = self._cache_key(account_id)
+        with self._mem_cache_lock:
+            self._mem_cache.pop(key, None)
+
+    def touch_lms_session_memory(self, account_id: str, ttl_minutes: int = 25) -> None:
+        """Slide LMS expiry in process memory only (0 Firestore writes) after a verified live LMS hit."""
+        key = self._cache_key(account_id)
+        now = datetime.now()
+        new_lms_exp = now + timedelta(minutes=ttl_minutes)
+        with self._mem_cache_lock:
+            entry = self._mem_cache.get(key)
+            if not entry:
+                return
+            _, data = entry
+            updated = dict(data)
+            updated['last_accessed'] = now.isoformat()
+            if updated.get('lms_cookies'):
+                updated['lms_expires_at'] = new_lms_exp.isoformat()
+                try:
+                    cur_exp = datetime.fromisoformat(updated['expires_at'])
+                    if new_lms_exp > cur_exp:
+                        updated['expires_at'] = new_lms_exp.isoformat()
+                except (ValueError, TypeError, KeyError):
+                    pass
+            self._mem_cache[key] = (time.monotonic(), updated)
     
     def store_session_cookies(self, account_id: str, cookies: Dict[str, str], 
                             expires_at: Optional[datetime] = None, 
@@ -48,20 +104,11 @@ class LMSSessionManager:
             session_data_path = self._get_session_data_path(account_id)
             os.makedirs(os.path.dirname(session_data_path), exist_ok=True)
             
-            # Load existing session data if it exists
-            existing_data = self._load_from_firestore(account_id)
-            if not existing_data:
-                if os.path.exists(session_data_path):
-                    try:
-                        with open(session_data_path, 'rb') as f:
-                            existing_data = pickle.load(f)
-                        if not self._validate_session_data(existing_data):
-                            existing_data = None
-                    except Exception as e:
-                        logger.warning(f"Could not load existing session data for account {account_id}: {e}")
-                        existing_data = None
-            elif not self._validate_session_data(existing_data):
-                existing_data = None
+            # Only load existing session data when merging partial cookie types ('cms' or 'lms').
+            # A 'combined' write replaces the full bundle, so skip the pre-read Firestore round-trip.
+            existing_data = None
+            if session_type != 'combined':
+                existing_data = self._load_raw_session_data(account_id)
             
             now = datetime.now()
             cms_cookies, lms_cookies = self._split_session_cookies(cookies)
@@ -116,13 +163,16 @@ class LMSSessionManager:
             session_data['last_accessed'] = now.isoformat()
             
             # Store session data securely
-            with open(session_data_path, 'wb') as f:
-                pickle.dump(session_data, f)
-            
-            # Set file permissions (read/write for owner only)
-            os.chmod(session_data_path, 0o600)
+            try:
+                with open(session_data_path, 'wb') as f:
+                    pickle.dump(session_data, f)
+                # Set file permissions (read/write for owner only)
+                os.chmod(session_data_path, 0o600)
+            except OSError as cache_err:
+                logger.debug(f"Skipped local session file write for account {account_id}: {cache_err}")
             
             self._save_to_firestore(account_id, session_data)
+            self._set_mem_cached(account_id, session_data)
             
             logger.info(f"Successfully stored {len(cookies)} {session_type} session cookies for account {account_id}")
             return True
@@ -143,22 +193,9 @@ class LMSSessionManager:
             Session cookies dictionary or None if not available/expired
         """
         try:
-            session_data = self._load_from_firestore(account_id)
-            session_data_path = self._get_session_data_path(account_id)
-            
+            session_data = self._load_raw_session_data(account_id)
             if not session_data:
-                if not os.path.exists(session_data_path):
-                    logger.debug(f"No session file found for account {account_id}")
-                    return None
-                
-                # Load session data
-                with open(session_data_path, 'rb') as f:
-                    session_data = pickle.load(f)
-            
-            # Validate session data structure
-            if not self._validate_session_data(session_data):
-                logger.warning(f"Invalid session data for account {account_id}")
-                self._cleanup_session_file(account_id)
+                logger.debug(f"No session data found for account {account_id}")
                 return None
             
             # Check if session has expired
@@ -168,13 +205,7 @@ class LMSSessionManager:
                 self._cleanup_session_file(account_id)
                 return None
             
-            # Update last accessed time
-            session_data['last_accessed'] = datetime.now().isoformat()
-            with open(session_data_path, 'wb') as f:
-                pickle.dump(session_data, f)
-            self._save_to_firestore(account_id, session_data)
-            
-            # Return requested cookie type
+            # Return requested cookie type (pure read: no disk or Firestore writes on read)
             if cookie_type == 'cms':
                 cookies = session_data.get('cms_cookies', {})
             elif cookie_type == 'lms':
@@ -226,17 +257,8 @@ class LMSSessionManager:
             True if session is valid, False otherwise
         """
         try:
-            session_data = self._load_from_firestore(account_id)
-            session_data_path = self._get_session_data_path(account_id)
+            session_data = self._load_raw_session_data(account_id)
             if not session_data:
-                if not os.path.exists(session_data_path):
-                    return False
-                
-                # Load and validate session
-                with open(session_data_path, 'rb') as f:
-                    session_data = pickle.load(f)
-            
-            if not self._validate_session_data(session_data):
                 return False
             
             # Check expiration
@@ -275,8 +297,15 @@ class LMSSessionManager:
         except (ValueError, TypeError, KeyError):
             return None
 
-    def _load_raw_session_data(self, account_id: str) -> Optional[Dict[str, Any]]:
-        """Load raw session data from Firestore or local pickle cache."""
+    def _load_raw_session_data(self, account_id: str, bypass_mem_cache: bool = False) -> Optional[Dict[str, Any]]:
+        """Load raw session data from memory cache, Firestore, or local pickle cache."""
+        if not bypass_mem_cache:
+            cached = self._get_mem_cached(account_id)
+            if cached is not None:
+                if self._validate_session_data(cached):
+                    return cached
+                self._evict_mem_cached(account_id)
+
         session_data = self._load_from_firestore(account_id)
         session_data_path = self._get_session_data_path(account_id)
         if not session_data:
@@ -286,7 +315,51 @@ class LMSSessionManager:
                 session_data = pickle.load(f)
         if not self._validate_session_data(session_data):
             return None
-        return session_data
+        self._set_mem_cached(account_id, session_data)
+        return dict(session_data)
+
+    def load_session_bundle(
+        self,
+        account_id: str,
+        require_phpsessid: bool = True,
+        expiring_threshold_seconds: int = 300,
+    ) -> Optional[Dict[str, Any]]:
+        """Single-lookup helper returning LMS cookies, expiry, and expiring-soon flag."""
+        try:
+            session_data = self._load_raw_session_data(account_id)
+            if not session_data:
+                return None
+
+            now = datetime.now()
+            expires_at = datetime.fromisoformat(session_data['expires_at'])
+            if now > expires_at:
+                return None
+
+            lms_cookies = session_data.get('lms_cookies') or {}
+            if not lms_cookies:
+                return None
+
+            if require_phpsessid:
+                has_php = any(k.lower() == 'phpsessid' and v for k, v in lms_cookies.items())
+                if not has_php:
+                    return None
+
+            lms_expires_at = self._get_lms_expiry(session_data)
+            if not lms_expires_at or now > lms_expires_at:
+                return None
+
+            lms_time_remaining = (lms_expires_at - now).total_seconds()
+            all_cookies = session_data.get('cookies') or dict(lms_cookies)
+            return {
+                'cookies': all_cookies,
+                'lms_cookies': lms_cookies,
+                'lms_expires_at': lms_expires_at,
+                'lms_time_remaining': lms_time_remaining,
+                'expiring_soon': 0 < lms_time_remaining <= expiring_threshold_seconds,
+            }
+        except Exception as e:
+            logger.error(f"Error loading session bundle for account {account_id}: {e}")
+            return None
 
     def is_lms_session_valid(self, account_id: str, require_phpsessid: bool = True) -> bool:
         """Check whether stored LMS cookies (e.g. PHPSESSID) exist and are not expired."""
@@ -389,18 +462,10 @@ class LMSSessionManager:
             if additional_time is None:
                 additional_time = self.session_timeout
             
-            session_data = self._load_from_firestore(account_id)
+            session_data = self._load_raw_session_data(account_id)
             session_data_path = self._get_session_data_path(account_id)
             if not session_data:
-                if not os.path.exists(session_data_path):
-                    logger.debug(f"No session to extend for account {account_id}")
-                    return False
-                
-                # Load session data
-                with open(session_data_path, 'rb') as f:
-                    session_data = pickle.load(f)
-            
-            if not self._validate_session_data(session_data):
+                logger.debug(f"No session to extend for account {account_id}")
                 return False
             
             # Extend expiration time
@@ -411,9 +476,14 @@ class LMSSessionManager:
             session_data['last_accessed'] = datetime.now().isoformat()
             
             # Save updated session data
-            with open(session_data_path, 'wb') as f:
-                pickle.dump(session_data, f)
+            try:
+                os.makedirs(os.path.dirname(session_data_path), exist_ok=True)
+                with open(session_data_path, 'wb') as f:
+                    pickle.dump(session_data, f)
+            except OSError as cache_err:
+                logger.debug(f"Skipped local session cache write during extend for account {account_id}: {cache_err}")
             self._save_to_firestore(account_id, session_data)
+            self._set_mem_cached(account_id, session_data)
             
             logger.debug(f"Extended session for account {account_id} until {new_expires}")
             return True
@@ -525,16 +595,8 @@ class LMSSessionManager:
             Session information dictionary or None if no session
         """
         try:
-            session_data = self._load_from_firestore(account_id)
-            session_data_path = self._get_session_data_path(account_id)
+            session_data = self._load_raw_session_data(account_id)
             if not session_data:
-                if not os.path.exists(session_data_path):
-                    return None
-                
-                with open(session_data_path, 'rb') as f:
-                    session_data = pickle.load(f)
-            
-            if not self._validate_session_data(session_data):
                 return None
             
             expires_at = datetime.fromisoformat(session_data['expires_at'])
@@ -676,6 +738,7 @@ class LMSSessionManager:
             True if cleanup successful, False otherwise
         """
         try:
+            self._evict_mem_cached(account_id)
             self._delete_from_firestore(account_id)
             
             session_data_path = self._get_session_data_path(account_id)

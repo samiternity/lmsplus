@@ -445,3 +445,153 @@ def test_processing_limit_cancellation_and_file_token_binding():
     assert payload['purpose'] == 'mcp-assignment-download'
     with pytest.raises(ConnectorError):
         issue_download_token(SETTINGS, 'https://evil.test/file.pdf', {})
+
+
+def test_parse_course_assignments_response_accepts_rotated_transport_token():
+    from types import SimpleNamespace
+    from app.services.lms_scraper_service import LMSScraperService, LMSParsingError
+
+    scraper = LMSScraperService.__new__(LMSScraperService)
+    scraper.lms_base_url = 'https://lms.bahria.edu.pk'
+    scraper.assignments_url = scraper.lms_base_url + '/Student/Assignments.php'
+    html = '''<html><body>
+      <select id="courseId"><option value="">Select Course</option>
+        <option selected value="response-course-token">Networks</option></select>
+      <table class="table table-hover">
+        <tr><th>Assignment No</th><th>Title</th><th>Assignment File</th>
+        <th>Deadline</th><th>Added Submission</th><th>Marks Obtained</th><th>Action</th></tr>
+        <tr><td>1</td><td>Report</td><td><a href="/Student/Download.php?f=1">Assignment</a></td>
+        <td>20 December 2099-11:55 pm</td><td></td><td></td>
+        <td><a data-toggle="modal" data-target="#submit">Submit</a></td></tr>
+      </table></body></html>'''
+    response = SimpleNamespace(text=html, status_code=200, is_redirect=False, url=scraper.assignments_url, headers={})
+    rows = scraper.parse_course_assignments_response(response, 'request-course-token', expected_course_name='Networks')
+    assert len(rows) == 1
+    assert rows[0].course_name == 'Networks'
+
+    wrong = SimpleNamespace(
+        text=html.replace(
+            '<option selected value="response-course-token">Networks</option>',
+            '<option selected value="other-token">Calculus</option><option value="response-course-token">Networks</option>',
+        ),
+        status_code=200, is_redirect=False, url=scraper.assignments_url, headers={},
+    )
+    with pytest.raises(LMSParsingError) as err:
+        scraper.parse_course_assignments_response(wrong, 'request-course-token', expected_course_name='Networks')
+    assert getattr(err.value, 'reason', None) == 'course_mismatch'
+
+    missing = SimpleNamespace(text=html.replace('Networks', 'Calculus'), status_code=200, is_redirect=False,
+                              url=scraper.assignments_url, headers={})
+    with pytest.raises(LMSParsingError) as missing_err:
+        scraper.parse_course_assignments_response(missing, 'request-course-token', expected_course_name='Networks')
+    assert getattr(missing_err.value, 'reason', None) == 'course_ambiguous'
+
+
+def test_stale_snapshot_course_token_recovers_via_course_discovery_and_deduplicates():
+    class RotatingUniversity(University):
+        def options(self, cookies, deadline):
+            self.option_calls += 1
+            return {'semester': 'semester', 'courses': [{'code': 'fresh-code', 'name': 'Networks'}]}
+
+        def assignments(self, cookies, semester, course, deadline, *, expected_course_name=None):
+            self.scrapes.append((dict(cookies), semester, course, expected_course_name))
+            if course != 'fresh-code':
+                raise ConnectorError('scraping_failure', 'Stale token', reason='missing_table')
+            return [dict(ROW, course_code='fresh-code')]
+
+    service, university = connector(
+        RotatingUniversity(),
+        snapshot={'latest_semester': 'semester', 'all_assignments': [dict(ROW, course_code='stale-code')]},
+    )
+    result = service.get('a', 'Networks')
+    assert result.data['status'] == 'ready'
+    assert university.option_calls == 1
+    assert [call[2] for call in university.scrapes] == ['stale-code', 'fresh-code']
+    assert university.scrapes[0][3] == 'Networks'
+
+    # Subsequent call uses deduplicated fresh metadata without false ambiguity or re-discovery.
+    second = service.get('a', 'Networks')
+    assert second.data['status'] == 'ready'
+    assert university.option_calls == 1
+
+
+def test_university_client_options_ignores_empty_selected_semester_and_pools_without_cookies():
+    from lms_mcp.university import UniversityClient
+
+    class FakeResponse:
+        def __init__(self, body):
+            self.status_code = 200
+            self.is_redirect = False
+            self.headers = {'X-Proxy-Set-Cookie': 'PHPSESSID=rotated; Path=/'}
+            self.url = 'https://worker.test/?url=https%3A%2F%2Flms.bahria.edu.pk%2FStudent%2FAssignments.php'
+            self._body = body.encode()
+            self._content = None
+            self._content_consumed = False
+            self.encoding = 'utf-8'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def iter_content(self, size):
+            yield self._body
+
+        @property
+        def text(self):
+            return (self._content or self._body).decode('utf-8')
+
+    html = '''<html><body>
+      <select id="semesterId">
+        <option selected value="  ">Select Semester</option>
+        <option value="MjAyNTM%3D">Fall 2026</option>
+      </select>
+      <select id="courseId">
+        <option value="">Select Course</option>
+        <option value="Y291cnNlMQ%3D%3D">Networks</option>
+      </select></body></html>'''
+    seen = []
+
+    class FakeHTTP:
+        def get(self, url, **kwargs):
+            seen.append(kwargs)
+            return FakeResponse(html)
+
+    client = UniversityClient(SETTINGS, lambda aid: None, http=FakeHTTP())
+    cookies = {'PHPSESSID': 'orig'}
+    options = client.options(cookies, Deadline())
+    assert options['semester'] == 'MjAyNTM='
+    assert options['courses'] == [{'code': 'Y291cnNlMQ==', 'name': 'Networks'}]
+    assert 'User-Agent' in seen[0]['headers']
+
+    # Default HTTP client uses a pooled session that never retains cookies across accounts.
+    default_client = UniversityClient(SETTINGS, lambda aid: None)
+    assert hasattr(default_client.http, 'adapters')
+    default_client.http.cookies.set('PHPSESSID', 'should-not-stick')
+    assert len(default_client.http.cookies) == 0
+
+
+def test_session_manager_loads_firestore_session_when_local_dir_missing(tmp_path, monkeypatch):
+    from app.services.lms_session_manager import LMSSessionManager
+
+    mgr = LMSSessionManager()
+    saved_writes = []
+    fake_session = {
+        'account_id': 'cold-acct',
+        'cookies': {'PHPSESSID': 'live-lms-cookie'},
+        'cms_cookies': {},
+        'lms_cookies': {'PHPSESSID': 'live-lms-cookie'},
+        'created_at': '2026-12-25T00:00:00',
+        'expires_at': '2099-01-01T00:00:00',
+        'last_accessed': '2026-12-25T00:00:00',
+        'session_type': 'combined',
+    }
+    monkeypatch.setattr(mgr, '_load_from_firestore', lambda aid: dict(fake_session))
+    monkeypatch.setattr(mgr, '_save_to_firestore', lambda aid, data: saved_writes.append(aid) or True)
+    monkeypatch.setattr(mgr, '_get_session_data_path', lambda aid: str(tmp_path / 'missing' / aid / 'lms' / 'session_data.pkl'))
+
+    cookies = mgr.load_session_cookies('cold-acct', cookie_type='lms')
+    assert cookies == {'PHPSESSID': 'live-lms-cookie'}
+    assert saved_writes == []
+

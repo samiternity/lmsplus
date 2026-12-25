@@ -1,5 +1,6 @@
 """Account-scoped assignment selection without dashboard refresh side effects."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import time
@@ -95,19 +96,35 @@ class AssignmentConnector:
             raise ConnectorError('invalid_request', 'Provide an assignment identifier returned by this tool.')
         deadline = deadline or Deadline()
         timing = deadline.timing
-        with timing.measure('session_lookup'):
-            session = RequestSession(self.coordinator, account_id, deadline)
+        account_digest = digest(account_id)
+        session_key = 'mcp_sessions/' + account_digest
+        metadata_key = 'mcp_course_metadata/' + account_digest
         with timing.measure('metadata_lookup'):
-            snapshot = self.metadata(account_id) or {}
-            metadata_key = 'mcp_course_metadata/' + digest(account_id)
-            known = self.store.get(metadata_key) or {}
-        semester = snapshot.get('latest_semester') or known.get('semester')
-        courses = {}
-        if known.get('semester') == semester:
-            courses.update({c['code']: c for c in known.get('courses', [])})
+            def load_connector_docs():
+                if hasattr(self.store, 'get_many'):
+                    return self.store.get_many([session_key, metadata_key])
+                return {session_key: self.store.get(session_key), metadata_key: self.store.get(metadata_key)}
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                docs_future = pool.submit(load_connector_docs)
+                snapshot = self.metadata(account_id) or {}
+                connector_docs = docs_future.result()
+            known = connector_docs.get(metadata_key) or {}
+        with timing.measure('session_lookup'):
+            initial_state = self.coordinator.from_record(account_id, connector_docs.get(session_key))
+            session = RequestSession(self.coordinator, account_id, deadline, state=initial_state)
+        semester = known.get('semester') or snapshot.get('latest_semester')
+        courses_by_name = {}
         for assignment in snapshot.get('all_assignments', []):
             if assignment.get('course_code') and assignment.get('course_name'):
-                courses[assignment['course_code']] = {'code': assignment['course_code'], 'name': assignment['course_name']}
+                key = normalize(assignment['course_name']) or assignment['course_code']
+                courses_by_name[key] = {'code': assignment['course_code'], 'name': assignment['course_name']}
+        if known.get('semester') == semester:
+            for item in known.get('courses', []):
+                if item.get('code') and item.get('name'):
+                    key = normalize(item['name']) or item['code']
+                    courses_by_name[key] = item
+        courses = {c['code']: c for c in courses_by_name.values()}
 
         def matches():
             exact = [c for c in courses.values() if course == c['code'] or normalize(course) == normalize(c['name'])]
@@ -116,12 +133,28 @@ class AssignmentConnector:
             query = normalize(course)
             return [c for c in courses.values() if query and query in normalize(c['name'])]
 
-        candidates = matches()
-        if not semester or not candidates:
+        def discover():
+            nonlocal courses, semester
             options = session.call(lambda cookies: self.university.options(cookies, deadline), stage='course_discovery')
             courses = {c['code']: c for c in options['courses']}
             semester = options['semester']
             self.store.put(metadata_key, options)
+
+        def scrape_course(target_course):
+            def run(cookies):
+                try:
+                    return self.university.assignments(
+                        cookies, semester, target_course['code'], deadline,
+                        expected_course_name=target_course['name'])
+                except TypeError:
+                    return self.university.assignments(cookies, semester, target_course['code'], deadline)
+            return session.call(run, stage='course_scrape')
+
+        discovered = False
+        candidates = matches()
+        if not semester or not candidates:
+            discover()
+            discovered = True
             candidates = matches()
         if not candidates:
             return AssignmentResult({'status': 'course_not_found', 'courses': list(courses.values()),
@@ -130,8 +163,26 @@ class AssignmentConnector:
             return AssignmentResult({'status': 'course_ambiguous', 'courses': candidates,
                                      'message': 'Ask the student which course they mean.'})
         selected_course = candidates[0]
-        rows = session.call(lambda cookies: self.university.assignments(cookies, semester, selected_course['code'], deadline),
-                            stage='course_scrape')
+        try:
+            rows = scrape_course(selected_course)
+        except ConnectorError as error:
+            if error.code != 'scraping_failure' or discovered:
+                raise
+            # Cached snapshot/metadata tokens can go stale across LMS sessions; refresh once.
+            discover()
+            discovered = True
+            candidates = matches()
+            if not candidates and selected_course.get('name'):
+                previous_name = normalize(selected_course['name'])
+                candidates = [c for c in courses.values() if normalize(c['name']) == previous_name]
+            if not candidates:
+                return AssignmentResult({'status': 'course_not_found', 'courses': list(courses.values()),
+                                         'message': 'Choose a course name or code from courses and try again.'})
+            if len(candidates) != 1:
+                return AssignmentResult({'status': 'course_ambiguous', 'courses': candidates,
+                                         'message': 'Ask the student which course they mean.'})
+            selected_course = candidates[0]
+            rows = scrape_course(selected_course)
         from app.utils.assignment_categorization import categorize_assignments, sort_assignments_by_deadline
         pending = sort_assignments_by_deadline(categorize_assignments(rows)['pending'], ascending=True)
 

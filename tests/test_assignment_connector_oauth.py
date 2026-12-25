@@ -370,3 +370,54 @@ def test_public_oauth_limits_and_single_use_consent(monkeypatch):
             oauth.approve(request_id, 'user', 'account')
 
     asyncio.run(exercise())
+
+
+def test_authenticated_get_mcp_returns_405_immediately_instead_of_hanging_sse(environment):
+    env = environment
+    client_id = register(env)
+    token = exchange(env, client_id, authorize(env, client_id)).json()['access_token']
+    # Unauthenticated GET still returns 401 challenge.
+    assert env.client.get('/mcp', headers={'Accept': 'text/event-stream'}).status_code == 401
+    # Invalid bearer still returns 401.
+    assert env.client.get('/mcp', headers={'Accept': 'text/event-stream', 'Authorization': 'Bearer bad'}).status_code == 401
+    # Valid bearer GET returns 405 Method Not Allowed immediately (no standalone SSE stream).
+    response = env.client.get('/mcp', headers={'Accept': 'text/event-stream', 'Authorization': 'Bearer ' + token})
+    assert response.status_code == 405
+    assert 'POST' in response.headers.get('allow', '')
+
+
+def test_failure_reason_is_logged_as_safe_enum_and_batches_auth_reads(environment, monkeypatch, caplog):
+    from lms_mcp.core import ConnectorError
+
+    env = environment
+    client_id = register(env)
+    token = exchange(env, client_id, authorize(env, client_id)).json()['access_token']
+
+    def fail_scrape(account, course, assignment_id, deadline):
+        with deadline.timing.measure('course_scrape'):
+            raise ConnectorError('scraping_failure', 'The university assignment table could not be read.',
+                                 reason='course_mismatch')
+
+    monkeypatch.setattr(env.app.extensions['lms_mcp'].assignments, 'get', fail_scrape)
+    with caplog.at_level(logging.INFO, logger='lms_mcp.server'):
+        result = tool(env, token).json()['result']
+    assert result['isError']
+    records = [record.getMessage() for record in caplog.records if record.name == 'lms_mcp.server']
+    metrics = json.loads(records[-1])
+    assert metrics['outcome'] == 'scraping_failure'
+    assert metrics['failure_reason'] == 'course_mismatch'
+    assert result['_meta']['lmsplus']['failure_reason'] == 'course_mismatch'
+
+    # Live read recheck catches mid-request revocation before disclosing content.
+    def revoke_mid_request(account, course, assignment_id, deadline):
+        connection = env.store.connections('student-a')[0]
+        env.oauth.disconnect(connection['id'], 'student-a')
+        return AssignmentResult({'status': 'ready', 'server_elapsed_ms': 1},
+                                [{'type': 'text', 'text': 'Must not disclose'}])
+
+    monkeypatch.setattr(env.app.extensions['lms_mcp'].assignments, 'get', revoke_mid_request)
+    revoked = tool(env, token).json()['result']
+    assert revoked['isError']
+    assert revoked['structuredContent']['status'] == 'connection_unavailable'
+    assert 'Must not disclose' not in json.dumps(revoked)
+

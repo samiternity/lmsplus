@@ -8,6 +8,7 @@ import time
 
 from app.config import get_config
 from app.services.budget_monitor import get_budget_monitor
+from app.utils.lms_logger import record_trace_phase, record_trace_count
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,7 @@ class FirestoreService:
             return False
             
         try:
+            _t0 = time.perf_counter()
             # Check budget
             self.monitor.check_can_proceed('write')
             
@@ -72,6 +74,8 @@ class FirestoreService:
                 doc_ref.set(data, merge=True)
             else:
                 doc_ref.set(data)
+            record_trace_phase('firestore_ms', (time.perf_counter() - _t0) * 1000.0)
+            record_trace_count('firestore_writes', 1)
             
             # Invalidate cache
             cache_key = f"{collection}/{doc_id}"
@@ -102,15 +106,19 @@ class FirestoreService:
             if not bypass_cache and cache_key in self._cache:
                 entry = self._cache[cache_key]
                 if time.time() < entry['expires_at']:
+                    record_trace_count('firestore_cache_hits', 1)
                     return entry['data']
                 else:
                     del self._cache[cache_key]
             
             # Check budget
+            _t0 = time.perf_counter()
             self.monitor.check_can_proceed('read')
             
             doc_ref = self.db.collection(collection).document(doc_id)
             doc = doc_ref.get()
+            record_trace_phase('firestore_ms', (time.perf_counter() - _t0) * 1000.0)
+            record_trace_count('firestore_reads', 1)
             
             # Log cost
             self.monitor.log_usage('firestore_reads_daily')
@@ -158,8 +166,11 @@ class FirestoreService:
             return False
             
         try:
+            _t0 = time.perf_counter()
             self.monitor.check_can_proceed('write')
             self.db.collection(collection).document(doc_id).delete()
+            record_trace_phase('firestore_ms', (time.perf_counter() - _t0) * 1000.0)
+            record_trace_count('firestore_writes', 1)
             
             # Invalidate cache
             cache_key = f"{collection}/{doc_id}"

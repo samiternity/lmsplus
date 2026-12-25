@@ -865,11 +865,17 @@
 {% endblock %}
 
 {% block scripts %}
-<script id="lectureNotesScript" data-download-origin="{{ lecture_download_origin | default('') }}" src="{{ url_for('static', filename='js/lms_lecture_notes_new.js') }}"></script>
+<script>
+    const ACTIVE_ACCOUNT_ID = {{ (active_account_id or '') | tojson }};
+    const INITIAL_LECTURE_OPTIONS = {{ (initial_options or None) | tojson }};
+</script>
+<script id="lectureNotesScript" data-download-origin="{{ lecture_download_origin | default('') }}" src="{{ url_for('static', filename='js/lms_lecture_notes_new.js') }}?v=2" fetchpriority="high"></script>
 <script>
     let currentAttempt = 1;
     const maxAttempts = 3;
     const attemptDelay = 3000;
+    const OPTIONS_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours (matches server options TTL)
+    const OPTIONS_CACHE_KEY = ACTIVE_ACCOUNT_ID ? `unitrack_lms_opts_v1:${ACTIVE_ACCOUNT_ID}:lectures` : null;
 
     const STEPS = [
         ['step-connect',  15, 'Connecting to LMS...'],
@@ -910,8 +916,100 @@
         });
     }
 
+    function readCachedOptions() {
+        if (!OPTIONS_CACHE_KEY) return null;
+        try {
+            const raw = localStorage.getItem(OPTIONS_CACHE_KEY);
+            if (!raw) return null;
+            const parsed = JSON.parse(raw);
+            if (!parsed || !Array.isArray(parsed.semesters) || parsed.semesters.length === 0) return null;
+            if (!parsed.ts || (Date.now() - parsed.ts) > OPTIONS_CACHE_TTL_MS) return null;
+            return parsed;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function writeCachedOptions(semesters, courses) {
+        if (!OPTIONS_CACHE_KEY || !Array.isArray(semesters) || semesters.length === 0) return;
+        try {
+            localStorage.setItem(OPTIONS_CACHE_KEY, JSON.stringify({
+                semesters,
+                courses: Array.isArray(courses) ? courses : [],
+                ts: Date.now(),
+            }));
+        } catch (e) {}
+    }
+
+    function applyOptionsToPicker(semesters, courses, { preserveIfSelected = false } = {}) {
+        const semesterSelect = document.getElementById('semesterSelect');
+        const courseSelect = document.getElementById('courseSelect');
+        if (!semesterSelect || !Array.isArray(semesters) || semesters.length === 0) return false;
+
+        if (preserveIfSelected && courseSelect && courseSelect.value) {
+            return true;
+        }
+
+        semesterSelect.innerHTML = '';
+        semesters.forEach((semester, index) => {
+            const option = document.createElement('option');
+            option.value = semester.code;
+            option.textContent = semester.name;
+            if (index === 0) option.selected = true;
+            semesterSelect.appendChild(option);
+        });
+
+        if (semesterSelect.tomselect) {
+            semesterSelect.tomselect.sync();
+        }
+
+        document.getElementById('initialLoadingState').style.display = 'none';
+        document.getElementById('mainContent').style.display = 'block';
+
+        if (Array.isArray(courses) && courses.length > 0 && courseSelect) {
+            courseSelect.innerHTML = '<option value="" disabled hidden selected>Select a course...</option>';
+            courses.forEach((course) => {
+                const option = document.createElement('option');
+                option.value = course.code;
+                option.textContent = course.name;
+                courseSelect.appendChild(option);
+            });
+            if (courseSelect.tomselect) {
+                courseSelect.tomselect.sync();
+                courseSelect.tomselect.setValue('');
+            }
+        } else if (semesterSelect.value && !preserveIfSelected) {
+            semesterSelect.dispatchEvent(new Event('change'));
+        }
+        return true;
+    }
+
     document.addEventListener('DOMContentLoaded', function () {
         {% if load_via_ajax %}
+        // Fast path 1: Server already had options warm in memory
+        if (INITIAL_LECTURE_OPTIONS && Array.isArray(INITIAL_LECTURE_OPTIONS.semesters) && INITIAL_LECTURE_OPTIONS.semesters.length > 0) {
+            applyOptionsToPicker(INITIAL_LECTURE_OPTIONS.semesters, INITIAL_LECTURE_OPTIONS.courses || []);
+            writeCachedOptions(INITIAL_LECTURE_OPTIONS.semesters, INITIAL_LECTURE_OPTIONS.courses || []);
+            return;
+        }
+
+        // Fast path 2: Per-account cached dropdown options in localStorage (instant picker + silent refresh)
+        const cachedOpts = readCachedOptions();
+        if (cachedOpts && Array.isArray(cachedOpts.courses) && cachedOpts.courses.length > 0) {
+            applyOptionsToPicker(cachedOpts.semesters, cachedOpts.courses);
+            fetch('/lms/api/lecture-notes/options', { priority: 'low' })
+                .then(res => (res.ok ? res.json() : null))
+                .then(data => {
+                    if (data && data.success && Array.isArray(data.semesters) && data.semesters.length > 0) {
+                        writeCachedOptions(data.semesters, data.courses || []);
+                        applyOptionsToPicker(data.semesters, data.courses || [], { preserveIfSelected: true });
+                    }
+                })
+                .catch(() => {});
+            return;
+        }
+
+        // Cold path: Show loading card and fetch options live
         STEPS.forEach(([id]) => { const el = document.getElementById(id); if (el) el.classList.remove('active','done'); });
         const firstStep = document.getElementById('step-connect');
         if (firstStep) firstStep.classList.add('active');
@@ -929,8 +1027,6 @@
     }
 
     function loadSemesterOptions() {
-        const semesterSelect = document.getElementById('semesterSelect');
-
         fetch('/lms/api/lecture-notes/options')
             .then(response => {
                 if (!response.ok) throw new Error('Server error: ' + response.status);
@@ -940,27 +1036,9 @@
             .then(data => {
                 if (data.success && data.semesters && data.semesters.length > 0) {
                     setStep(2); // loading lecture notes
-                    semesterSelect.innerHTML = '';
-                    data.semesters.forEach((semester, index) => {
-                        const option = document.createElement('option');
-                        option.value = semester.code;
-                        option.textContent = semester.name;
-                        if (index === 0) option.selected = true;
-                        semesterSelect.appendChild(option);
-                    });
-                    
-                    if (semesterSelect.tomselect) {
-                        semesterSelect.tomselect.sync();
-                    }
-
+                    writeCachedOptions(data.semesters, data.courses || []);
                     setStep(3); // finalizing
-                    setTimeout(() => {
-                        document.getElementById('initialLoadingState').style.display = 'none';
-                        document.getElementById('mainContent').style.display = 'block';
-                        if (semesterSelect.value) {
-                            semesterSelect.dispatchEvent(new Event('change'));
-                        }
-                    }, 400);
+                    applyOptionsToPicker(data.semesters, data.courses || []);
                 } else {
                     stopSimulatedProgress();
                     if (data.survey_required || data.error === 'CMS_SURVEY_REQUIRED') {

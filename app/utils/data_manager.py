@@ -7,6 +7,9 @@ import time
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Any
 import shutil
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 def _to_json_safe(obj):
@@ -147,18 +150,16 @@ class DataManager:
                         from app.utils.assignment_identity import assignment_snapshot_payload
                         payload.update(assignment_snapshot_payload(unified, safe_data, account_id))
                     self.save_unified_dashboard(account_id, payload, merge=True)
-                    from app.utils.lms_logger import resolve_enrollment
-                    print(f"[DATA_MGR] Saved {data_type} to user_dashboards for {resolve_enrollment(account_id)}")
+                    logger.debug("[DATA_MGR] Saved %s to user_dashboards for %s", data_type, account_id)
             elif data_type == 'attendance_yesterday_backup':
                 # Ephemeral rollback backup - skip Firestore
                 pass
             else:
                 try:
                     fs.save_document('account_data', f'{account_id}_{data_type}', safe_data)
-                    from app.utils.lms_logger import resolve_enrollment
-                    print(f"[DATA_MGR] Saved {data_type} to Firestore for {resolve_enrollment(account_id)}")
+                    logger.debug("[DATA_MGR] Saved %s to Firestore for %s", data_type, account_id)
                 except Exception as e:
-                    print(f"[DATA_MGR] Firestore save failed: {e}")
+                    logger.warning("[DATA_MGR] Firestore save failed: %s", e)
 
         try:
 
@@ -215,11 +216,10 @@ class DataManager:
                     if data:
                         # Sanitize any Firestore Timestamp objects that may have slipped through.
                         data = _to_json_safe(data)
-                        from app.utils.lms_logger import resolve_enrollment
-                        print(f"[DATA_MGR] Loaded {data_type} from Firestore for {resolve_enrollment(account_id)}")
+                        logger.debug("[DATA_MGR] Loaded %s from Firestore for %s", data_type, account_id)
                         return data
                 except Exception as e:
-                    print(f"[DATA_MGR] Firestore load failed: {e}")
+                    logger.warning("[DATA_MGR] Firestore load failed: %s", e)
 
         try:
 
@@ -328,10 +328,9 @@ class DataManager:
                     from app.utils.session_encryption import encrypt_session
                     doc_id = f'{account_id}_cms_session'
                     fs.save_document('account_data', doc_id, encrypt_session(doc_id, {'cookies': dict_data}))
-                    from app.utils.lms_logger import resolve_enrollment
-                    print(f"[DATA_MGR] Saved cms_session to Firestore for {resolve_enrollment(account_id)}")
+                    logger.debug("[DATA_MGR] Saved cms_session to Firestore for %s", account_id)
                 except Exception as e:
-                    print(f"[DATA_MGR] Firestore session save failed: {e}")
+                    logger.warning("[DATA_MGR] Firestore session save failed: %s", e)
 
             sessions_dir = self.get_account_data_path(account_id, 'sessions')
             os.makedirs(sessions_dir, exist_ok=True)

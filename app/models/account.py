@@ -566,8 +566,10 @@ class CMSAccount:
         if self.lms_credentials:
             data['lms_credentials'] = self.lms_credentials.to_dict()
             
-        if hasattr(self, 'lms_cache'):
-            data['lms_cache'] = self.lms_cache
+        # Never persist bulky per-course lms_cache inside the users/{id} Firestore doc
+        # (doing so exceeds Firestore's 1 MiB document limit and slows load_user on every request).
+        # Keep an empty dict for schema compatibility so oversized legacy docs shrink on next save.
+        data['lms_cache'] = {}
             
         if hasattr(self, 'lms_preferences'):
             data['lms_preferences'] = self.lms_preferences

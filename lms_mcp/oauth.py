@@ -29,9 +29,10 @@ logger = logging.getLogger(__name__)
 
 
 class AssignmentOAuthProvider(OAuthAuthorizationServerProvider):
-    def __init__(self, settings, store, owns_account, on_connected=None):
+    def __init__(self, settings, store, owns_account, on_connected=None, *, owns_user_doc=None):
         self.settings, self.store, self.owns_account = settings, store, owns_account
         self.on_connected = on_connected
+        self.owns_user_doc = owns_user_doc
         self.client_secret_cipher = Fernet(urlsafe_b64encode(hmac.digest(settings.key, b'mcp-client-secret-v1', 'sha256')))
 
     async def get_client(self, client_id):
@@ -162,14 +163,18 @@ class AssignmentOAuthProvider(OAuthAuthorizationServerProvider):
             )
         return self.store.run([key], deny_request)
 
-    def _check_connection(self, connection):
+    def _check_connection(self, connection, *, user_doc=None, has_user_doc=False):
         if not connection or connection.get('revoked'):
             raise TokenError('invalid_grant', 'The connection was revoked.')
         try:
             self.settings.check_account(connection['account_id'])
         except ConnectorError:
             raise TokenError('invalid_grant', 'The connection is unavailable.') from None
-        if not self.owns_account(connection['user_id'], connection['account_id']):
+        if has_user_doc and self.owns_user_doc is not None:
+            allowed = self.owns_user_doc(user_doc, connection['account_id'])
+        else:
+            allowed = self.owns_account(connection['user_id'], connection['account_id'])
+        if not allowed:
             raise TokenError('invalid_grant', 'The account is no longer available.')
 
     async def load_authorization_code(self, client, authorization_code):
@@ -224,14 +229,58 @@ class AssignmentOAuthProvider(OAuthAuthorizationServerProvider):
         record = self.store.get('mcp_tokens/' + token_hash)
         if not record or record['kind'] != kind or record['expires_at'] <= time.time():
             return None
-        connection = self.store.get('mcp_connections/' + record['connection_id'])
+        connection_key = 'mcp_connections/' + record['connection_id']
+        if self.owns_user_doc is not None and hasattr(self.store, 'get_many') and record.get('subject'):
+            user_key = 'users/' + record['subject']
+            docs = self.store.get_many([connection_key, user_key])
+            connection, user_doc, has_user_doc = docs.get(connection_key), docs.get(user_key), True
+        else:
+            connection, user_doc, has_user_doc = self.store.get(connection_key), None, False
         try:
-            self._check_connection(connection)
+            self._check_connection(connection, user_doc=user_doc, has_user_doc=has_user_doc)
         except TokenError:
             return None
         if not hmac.compare_digest(connection.get(kind + '_hash') or '', token_hash):
             return None
         return record, connection
+
+    def _recheck_access_token(self, token):
+        raw = getattr(token, 'token', None)
+        claims = getattr(token, 'claims', None) or {}
+        connection_id = claims.get('connection_id')
+        subject = getattr(token, 'subject', None)
+        if not (isinstance(raw, str) and len(raw) <= 256 and connection_id):
+            return None
+        token_hash = digest(raw)
+        token_key = 'mcp_tokens/' + token_hash
+        connection_key = 'mcp_connections/' + connection_id
+        if hasattr(self.store, 'get_many'):
+            keys = [token_key, connection_key]
+            user_key = ('users/' + subject) if (self.owns_user_doc is not None and subject) else None
+            if user_key:
+                keys.append(user_key)
+            docs = self.store.get_many(keys)
+            record = docs.get(token_key)
+            connection = docs.get(connection_key)
+            user_doc = docs.get(user_key) if user_key else None
+            has_user_doc = bool(user_key)
+        else:
+            loaded = self._load_token(raw, 'access')
+            return loaded[0] if loaded else None
+        if not record or record['kind'] != 'access' or record['expires_at'] <= time.time():
+            return None
+        if record.get('connection_id') != connection_id:
+            return None
+        try:
+            self._check_connection(connection, user_doc=user_doc, has_user_doc=has_user_doc)
+        except TokenError:
+            return None
+        if not hmac.compare_digest(connection.get('access_hash') or '', token_hash):
+            return None
+        return record
+
+    async def recheck_access_token(self, token):
+        return await asyncio.to_thread(self._recheck_access_token, token) is not None
 
     async def load_access_token(self, token):
         loaded = await asyncio.to_thread(self._load_token, token, 'access')

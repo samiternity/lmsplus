@@ -2135,6 +2135,102 @@ document.addEventListener('DOMContentLoaded', function() {
         // Keep age live every 30 seconds
         setInterval(updateAgeDisplay, 30000);
     }
+
+    // Low-priority sequential background snapshot refresh & LMS session warming after initial paint
+    (function scheduleAttendanceBackgroundTasks() {
+        const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content');
+        const headers = { 'Content-Type': 'application/json' };
+        if (csrfToken) headers['X-CSRFToken'] = csrfToken;
+
+        const ATT_KEY = 'unitrack_att_bg_ts';
+        const ATT_TTL_MS = 10 * 60 * 1000;
+        const WARM_KEY = 'unitrack_lms_warm_ts';
+        const WARM_TTL_MS = 15 * 60 * 1000;
+
+        const ageIconEl = document.getElementById('attendanceAgeIcon');
+        const showUpdatingUi = {{ 'false' if is_production else 'true' }};
+
+        const runBackgroundWork = async () => {
+            let shouldRefreshAtt = true;
+            try {
+                const lastAtt = parseInt(sessionStorage.getItem(ATT_KEY) || '0', 10);
+                if (lastAtt && (Date.now() - lastAtt) < ATT_TTL_MS) shouldRefreshAtt = false;
+            } catch (e) {}
+
+            let shouldWarmLms = true;
+            try {
+                const lastWarm = parseInt(sessionStorage.getItem(WARM_KEY) || '0', 10);
+                if (lastWarm && (Date.now() - lastWarm) < WARM_TTL_MS) shouldWarmLms = false;
+            } catch (e) {}
+
+            // 1. Refresh stale attendance first; show "Updating..." only on non-production builds
+            if (shouldRefreshAtt) {
+                const prevText = ageTextElement ? ageTextElement.textContent : '';
+                const prevIconClass = ageIconEl ? ageIconEl.className : 'far fa-clock';
+                if (showUpdatingUi) {
+                    if (ageTextElement) ageTextElement.textContent = 'Updating...';
+                    if (ageIconEl) ageIconEl.className = 'fas fa-spinner fa-spin';
+                }
+
+                try {
+                    const res = await fetch('/attendance/api/background-refresh', {
+                        method: 'POST',
+                        headers,
+                        body: '{}',
+                        priority: 'low',
+                    });
+                    const data = res.ok ? await res.json() : null;
+                    if (data && data.success) {
+                        if (!data.in_progress) {
+                            try { sessionStorage.setItem(ATT_KEY, String(Date.now())); } catch (e) {}
+                        }
+                        if (data.refreshed && data.changed) {
+                            if (showUpdatingUi && ageIconEl) ageIconEl.className = 'fas fa-check-circle';
+                            if (ageTextElement) {
+                                ageTextElement.innerHTML = 'New attendance available &middot; <a href="' + window.location.pathname + '" style="color: var(--primary-color); text-decoration: underline;">Reload</a>';
+                            }
+                        } else if (data.refreshed && showUpdatingUi) {
+                            if (ageIconEl) ageIconEl.className = 'fas fa-check-circle';
+                            if (ageTextElement) ageTextElement.textContent = 'Updated just now';
+                        } else if (showUpdatingUi) {
+                            if (ageIconEl) ageIconEl.className = prevIconClass;
+                            if (ageTextElement) ageTextElement.textContent = prevText;
+                        }
+                    } else if (showUpdatingUi) {
+                        if (ageIconEl) ageIconEl.className = prevIconClass;
+                        if (ageTextElement) ageTextElement.textContent = prevText;
+                    }
+                } catch (e) {
+                    if (showUpdatingUi) {
+                        if (ageIconEl) ageIconEl.className = prevIconClass;
+                        if (ageTextElement) ageTextElement.textContent = prevText;
+                    }
+                }
+            }
+
+            // 2. Warm LMS session sequentially after attendance refresh finishes (never overlap CMS logins)
+            if (shouldWarmLms) {
+                try {
+                    const res = await fetch('/lms/api/session/warm', {
+                        method: 'POST',
+                        headers,
+                        body: '{}',
+                        priority: 'low',
+                    });
+                    const data = res.ok ? await res.json() : null;
+                    if (data && data.success) {
+                        try { sessionStorage.setItem(WARM_KEY, String(Date.now())); } catch (e) {}
+                    }
+                } catch (e) {}
+            }
+        };
+
+        if ('scheduler' in window && 'postTask' in window.scheduler) {
+            window.scheduler.postTask(runBackgroundWork, { priority: 'background', delay: 800 }).catch(() => {});
+        } else {
+            setTimeout(runBackgroundWork, 800);
+        }
+    })();
 });
 </script>
 {% endblock %}

@@ -332,6 +332,21 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (data.is_stale && data.task_id) {
                     showRefreshingBadge();
                     pollRefreshStatus(data.task_id, 'lecture_notes');
+                } else if (data.is_stale && data.needs_refresh) {
+                    showRefreshingBadge();
+                    const refreshUrl = new URL('/lms/api/lecture-notes/fetch', window.location.origin);
+                    if (semester) refreshUrl.searchParams.append('semester', semester);
+                    refreshUrl.searchParams.append('course', course);
+                    refreshUrl.searchParams.append('refresh', 'true');
+                    fetch(refreshUrl, { priority: 'low' })
+                        .then(r => r.json())
+                        .then(fresh => {
+                            hideRefreshingBadge();
+                            if (fresh && fresh.success && Array.isArray(fresh.lecture_notes)) {
+                                displayLectureNotes(fresh.lecture_notes);
+                            }
+                        })
+                        .catch(() => hideRefreshingBadge());
                 }
             })
             .catch(error => {

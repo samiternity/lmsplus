@@ -6,6 +6,7 @@ from werkzeug.utils import secure_filename
 import logging
 import os
 import threading
+import time
 import uuid
 import urllib.parse
 import re
@@ -26,7 +27,15 @@ from app.utils.lms_notifications import (
     create_notification, get_notifications, dismiss_notification, clear_notifications,
     update_progress, complete_progress, NotificationType, NotificationPriority
 )
-from app.utils.lms_logger import log_error, log_warning, log_info, log_debug, log_user_activity, log_security_event
+from app.utils.lms_logger import (
+    log_error,
+    log_warning,
+    log_info,
+    log_debug,
+    log_user_activity,
+    log_security_event,
+    scraper_trace,
+)
 from app.utils.session_auth import is_account_authenticated, add_authenticated_account
 from app.utils.limiter import limiter
 
@@ -37,10 +46,16 @@ logger = logging.getLogger(__name__)
 # Create LMS blueprint
 lms_bp = Blueprint('lms', __name__, url_prefix='/lms')
 
-# Initialize LMS service
+# Process-wide shared LMS service instance (also attached to app.lms_service in create_app
+# so routes, background service, and memory caches share a single instance).
 lms_service = LMSService()
 group_manager = GroupManager()
 ASSIGNMENT_UPLOAD_MAX_SIZE = 15 * 1024 * 1024
+
+# 6-hour per-account negative cache for manual /api/cms/check-surveys checks
+_survey_check_cache: Dict[str, tuple] = {}
+_survey_check_cache_lock = threading.Lock()
+_SURVEY_NEGATIVE_CACHE_TTL_SECONDS = 6 * 3600.0
 
 def require_lms_authentication(f):
     """
@@ -261,8 +276,13 @@ def inject_lms_context():
     try:
         account_id = get_active_account_id()
         if account_id:
-            # Get service status for navigation indicators
-            service_status = lms_service.get_service_status(account_id)
+            # Lightweight local status check (no Firestore or upstream network calls on HTML shell render)
+            active_account = current_user.get_active_account() if current_user.is_authenticated else None
+            has_creds = bool(
+                active_account
+                and getattr(active_account, 'cms_username', None)
+                and getattr(active_account, 'cms_password', None)
+            )
             
             # Get notifications for the user
             notifications = get_notifications(account_id)
@@ -278,8 +298,8 @@ def inject_lms_context():
             }
             
             return {
-                'lms_authenticated': service_status.get('authentication', {}).get('is_valid', False),
-                'lms_service_status': service_status.get('overall_status', 'unknown'),
+                'lms_authenticated': has_creds,
+                'lms_service_status': 'healthy' if has_creds else 'unknown',
                 'lms_notifications': [n.to_dict() for n in notifications],
                 'lms_notification_counts': notification_counts,
                 'kill_switch_active': kill_switch_active
@@ -572,10 +592,13 @@ def assignments_new():
         
         logger.info(f"Loading assignments page for account {account_id}")
         
-        # Render page immediately - options will be loaded via AJAX
+        # Render page immediately; pre-hydrate dropdown options when already warm in memory
+        initial_options = lms_service.get_cached_options(account_id, 'assignments')
         return render_template('lms_assignments_new.html',
                              available_semesters=[],
                              available_courses=[],
+                             active_account_id=account_id,
+                             initial_options=initial_options,
                              load_via_ajax=True)
         
     except Exception as e:
@@ -602,10 +625,13 @@ def lecture_notes():
         
         logger.info(f"Loading lecture notes page for account {account_id}")
         
-        # Render page immediately - options will be loaded via AJAX
+        # Render page immediately; pre-hydrate dropdown options when already warm in memory
+        initial_options = lms_service.get_cached_options(account_id, 'lecture_notes')
         return render_template('lms_lecture_notes_new.html',
                              available_semesters=[],
                              available_courses=[],
+                             active_account_id=account_id,
+                             initial_options=initial_options,
                              load_via_ajax=True,
                              lecture_download_origin=file_worker_origin(),
                              native_zip_enabled=os.environ.get("ZIP_NATIVE_DOWNLOADS", "false").lower() == "true")
@@ -644,7 +670,8 @@ def get_quizzes_options():
     if not account_id:
         return jsonify(success=False, error='No active account found'), 400
     try:
-        return jsonify(success=True, **lms_service.get_quizzes_options(account_id))
+        with scraper_trace('lms_quizzes_options', account_id=account_id, route='/lms/api/quizzes/options'):
+            return jsonify(success=True, **lms_service.get_quizzes_options(account_id))
     except Exception as error:
         return _quiz_error_response(error)
 
@@ -658,7 +685,8 @@ def get_quizzes_courses():
     if not account_id or not semester:
         return jsonify(success=False, error='Active account and semester code are required'), 400
     try:
-        return jsonify(success=True, courses=lms_service.get_quizzes_courses_for_semester(account_id, semester))
+        with scraper_trace('lms_quizzes_courses', account_id=account_id, route='/lms/api/quizzes/courses'):
+            return jsonify(success=True, courses=lms_service.get_quizzes_courses_for_semester(account_id, semester))
     except Exception as error:
         return _quiz_error_response(error)
 
@@ -709,7 +737,9 @@ def get_quizzes_data():
                                                   expires_at=now + 300)
                 threading.Thread(target=refresh_quizzes, daemon=True).start()
         if rows is None:
-            rows = lms_service.get_quizzes_for_course(account_id, semester, course, force_refresh=True)
+            with scraper_trace('lms_quizzes_fetch', account_id=account_id, route='/lms/api/quizzes/data') as trace:
+                trace.set_fields(course=course, semester=semester, force_refresh=force_refresh)
+                rows = lms_service.get_quizzes_for_course(account_id, semester, course, force_refresh=True)
         data = [quiz.to_dict() for quiz in sorted(rows, key=lambda quiz: quiz.quiz_no)]
         return jsonify(success=True, quizzes=data, count=len(data), from_cache=from_cache,
                        is_stale=is_stale, task_id=task_id)
@@ -732,7 +762,8 @@ def get_assignments_options():
         
         logger.info(f"Getting assignments options for account {account_id}")
         
-        options = lms_service.get_assignments_options(account_id)
+        with scraper_trace('lms_assignments_options', account_id=account_id, route='/lms/api/assignments/options'):
+            options = lms_service.get_assignments_options(account_id)
         
         return jsonify({
             'success': True,
@@ -770,7 +801,8 @@ def get_lecture_notes_options():
         
         logger.info(f"Getting lecture notes options for account {account_id}")
         
-        options = lms_service.get_lecture_notes_options(account_id)
+        with scraper_trace('lms_lecture_notes_options', account_id=account_id, route='/lms/api/lecture-notes/options'):
+            options = lms_service.get_lecture_notes_options(account_id)
         
         return jsonify({
             'success': True,
@@ -871,12 +903,29 @@ def check_cms_surveys():
         account = current_user.get_active_account()
         if not account:
             return jsonify({'success': False, 'error': 'No active account found'}), 400
-        
+
+        force_refresh = request.args.get('refresh', 'false').lower() == 'true'
+        if not force_refresh:
+            with _survey_check_cache_lock:
+                cached = _survey_check_cache.get(account.account_id)
+                if cached and (time.monotonic() - cached[0]) < _SURVEY_NEGATIVE_CACHE_TTL_SECONDS:
+                    surveys = cached[1]
+                    return jsonify({
+                        'success': True,
+                        'has_surveys': len(surveys) > 0,
+                        'surveys': surveys,
+                        'cached': True,
+                    })
+
         from app.utils.enhanced_scraper import scraper_manager
-        scraper = scraper_manager.get_scraper(account)
-        
-        surveys = scraper.check_for_pending_surveys()
-        
+        with scraper_trace('cms_check_surveys', account_id=account.account_id, route='/lms/api/cms/check-surveys'):
+            scraper = scraper_manager.get_scraper(account)
+            surveys = scraper.check_for_pending_surveys()
+
+        if len(surveys) == 0:
+            with _survey_check_cache_lock:
+                _survey_check_cache[account.account_id] = (time.monotonic(), [])
+
         return jsonify({
             'success': True,
             'has_surveys': len(surveys) > 0,
@@ -1096,36 +1145,29 @@ def fetch_assignments():
         logger.info(f"Fetching assignments for account {account_id}, semester: {semester_code}, course: {course_code}")
         
         # Fetch assignments for the specific course
-        assignments_list = lms_service.get_assignments_for_course(
-            account_id,
-            semester_code=semester_code,
-            course_code=course_code,
-            force_refresh=force_refresh
-        )
+        with scraper_trace('lms_assignments_fetch', account_id=account_id, route='/lms/api/assignments/fetch') as trace:
+            trace.set_fields(course=course_code, semester=semester_code, force_refresh=force_refresh)
+            assignments_list = lms_service.get_assignments_for_course(
+                account_id,
+                semester_code=semester_code,
+                course_code=course_code,
+                force_refresh=force_refresh
+            )
         
         # Sort by assignment number
         assignments_list.sort(key=lambda a: a.assignment_no or 0)
         
-        # DEBUG: Log before conversion
-        logger.info(f"DEBUG: Converting {len(assignments_list)} assignments to dict")
+        logger.debug(f"Converting {len(assignments_list)} assignments to dict")
         if assignments_list:
             first = assignments_list[0]
-            logger.info(f"DEBUG: First assignment object - title={first.title}, deadline={first.deadline}, submission_file={first.submission_file}, solution_file={first.solution_file}, remarks={first.remarks}")
+            logger.debug(f"First assignment object - title={first.title}, deadline={first.deadline}")
         
         # Convert to dict
         assignments_data = [a.to_dict() if hasattr(a, 'to_dict') else a for a in assignments_list]
         
-        # DEBUG: Log first assignment data
         if assignments_data:
-            logger.info(f"DEBUG: First assignment dict keys: {assignments_data[0].keys()}")
-            logger.info(f"DEBUG: First assignment deadline: {assignments_data[0].get('deadline')}")
-            logger.info(f"DEBUG: First assignment submission_file: {assignments_data[0].get('submission_file')}")
-            logger.info(f"DEBUG: First assignment solution_file: {assignments_data[0].get('solution_file')}")
-            logger.info(f"DEBUG: First assignment remarks: {assignments_data[0].get('remarks')}")
-            
-            # Count how many have solution files
             with_solution = sum(1 for a in assignments_data if a.get('solution_file'))
-            logger.info(f"DEBUG: {with_solution} out of {len(assignments_data)} assignments have solution_file")
+            logger.debug(f"{with_solution} out of {len(assignments_data)} assignments have solution_file")
         
         return jsonify({
             'success': True,
@@ -1165,12 +1207,14 @@ def fetch_lecture_notes():
         logger.info(f"Fetching lecture notes for account {account_id}, semester: {semester_code}, course: {course_code}")
         
         # Fetch lecture notes for the specific course
-        lecture_notes_list = lms_service.get_lecture_notes_for_course(
-            account_id,
-            semester_code=semester_code,
-            course_code=course_code,
-            force_refresh=force_refresh
-        )
+        with scraper_trace('lms_lecture_notes_fetch', account_id=account_id, route='/lms/api/lecture-notes/fetch') as trace:
+            trace.set_fields(course=course_code, semester=semester_code, force_refresh=force_refresh)
+            lecture_notes_list = lms_service.get_lecture_notes_for_course(
+                account_id,
+                semester_code=semester_code,
+                course_code=course_code,
+                force_refresh=force_refresh
+            )
         
         # Sort by week number
         lecture_notes_list.sort(key=lambda n: n.week_no or 0)
@@ -1280,36 +1324,24 @@ def get_assignments_data():
             return jsonify({'success': True, 'assignments': data, 'count': len(data),
                             'from_cache': True, 'is_stale': False, 'task_id': None})
 
-        # 2. Try stale cache — serve it and kick off a background refresh
+        # 2. Try stale cache — return IMMEDIATELY without blocking on session re-auth
+        # or spawning an orphaned server thread (Cloud Run throttles CPU after HTTP response).
+        # The client triggers an async /api/assignments/fetch?refresh=true in the background.
         stale = lms_service._get_cached_assignments(account_id, combined_key, None, allow_stale=True)
         if stale:
-            # Pre-warm session in request context, then fire background thread
-            try:
-                lms_service.scraper_service._get_or_create_session(account_id)
-            except Exception as _sess_err:
-                logger.warning(f"Session pre-warm failed: {_sess_err}")
-
-            task_id = str(uuid.uuid4())
-            with _refresh_tasks_lock:
-                _refresh_tasks[task_id] = {'done': False, 'data': None, 'error': None}
-            t = threading.Thread(
-                target=_run_assignments_refresh,
-                args=(task_id, account_id, semester_code, course_code),
-                daemon=True
-            )
-            t.start()
-
             data = [a.to_dict() if hasattr(a, 'to_dict') else a for a in stale]
             data.sort(key=lambda a: a.get('assignment_no') or 0)
             return jsonify({'success': True, 'assignments': data, 'count': len(data),
-                            'from_cache': True, 'is_stale': True, 'task_id': task_id})
+                            'from_cache': True, 'is_stale': True, 'needs_refresh': True, 'task_id': None})
 
         # 3. No cache at all — scrape synchronously so current_user is available
         logger.info(f"No cache for assignments {combined_key}, scraping synchronously")
         try:
-            assignments_list = lms_service.get_assignments_for_course(
-                account_id, semester_code=semester_code, course_code=course_code, force_refresh=True
-            )
+            with scraper_trace('lms_assignments_data_miss', account_id=account_id, route='/lms/api/assignments/data') as trace:
+                trace.set_fields(course=course_code, semester=semester_code)
+                assignments_list = lms_service.get_assignments_for_course(
+                    account_id, semester_code=semester_code, course_code=course_code, force_refresh=True
+                )
         except Exception as scrape_err:
             logger.error(f"Synchronous assignments scrape failed: {scrape_err}", exc_info=True)
             return jsonify({'success': False, 'error': str(scrape_err)}), 500
@@ -1360,35 +1392,23 @@ def get_lecture_notes_data():
             return jsonify({'success': True, 'lecture_notes': data, 'count': len(data),
                             'from_cache': True, 'is_stale': False, 'task_id': None})
 
-        # 2. Try stale cache — serve it and kick off a background refresh
+        # 2. Try stale cache — return IMMEDIATELY without blocking on session re-auth
+        # or spawning an orphaned server thread (client triggers async fetch in background).
         stale = lms_service._get_cached_lecture_notes(account_id, combined_key, None, allow_stale=True)
         if stale:
-            try:
-                lms_service.scraper_service._get_or_create_session(account_id)
-            except Exception as _sess_err:
-                logger.warning(f"Session pre-warm failed: {_sess_err}")
-
-            task_id = str(uuid.uuid4())
-            with _refresh_tasks_lock:
-                _refresh_tasks[task_id] = {'done': False, 'data': None, 'error': None}
-            t = threading.Thread(
-                target=_run_lecture_notes_refresh,
-                args=(task_id, account_id, semester_code, course_code),
-                daemon=True
-            )
-            t.start()
-
             data = [n.to_dict() if hasattr(n, 'to_dict') else n for n in stale]
             data.sort(key=lambda n: n.get('week_no') or 0)
             return jsonify({'success': True, 'lecture_notes': data, 'count': len(data),
-                            'from_cache': True, 'is_stale': True, 'task_id': task_id})
+                            'from_cache': True, 'is_stale': True, 'needs_refresh': True, 'task_id': None})
 
         # 3. No cache at all — scrape synchronously
         logger.info(f"No cache for lecture notes {combined_key}, scraping synchronously")
         try:
-            notes_list = lms_service.get_lecture_notes_for_course(
-                account_id, semester_code=semester_code, course_code=course_code, force_refresh=True
-            )
+            with scraper_trace('lms_lecture_notes_data_miss', account_id=account_id, route='/lms/api/lecture-notes/data') as trace:
+                trace.set_fields(course=course_code, semester=semester_code)
+                notes_list = lms_service.get_lecture_notes_for_course(
+                    account_id, semester_code=semester_code, course_code=course_code, force_refresh=True
+                )
         except Exception as scrape_err:
             logger.error(f"Synchronous lecture notes scrape failed: {scrape_err}", exc_info=True)
             return jsonify({'success': False, 'error': str(scrape_err)}), 500
@@ -1408,6 +1428,55 @@ def get_lecture_notes_data():
         }), 200
     except Exception as e:
         logger.error(f"Error in get_lecture_notes_data: {e}", exc_info=True)
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
+@lms_bp.route('/api/session/warm', methods=['POST'])
+@login_required
+@require_lms_authentication
+@limiter.limit("12 per minute")
+def warm_lms_session():
+    """Pre-warm the user's LMS session in the background from snapshot pages.
+
+    If a valid LMS session with >7 minutes remaining already exists, returns
+    immediately with zero upstream network calls. Otherwise refreshes once via
+    the per-account single-flight lock so navigating to LMS pages is instant.
+    """
+    account_id = get_active_account_id()
+    if not account_id:
+        return jsonify({'success': False, 'error': 'No active account found'}), 400
+
+    try:
+        scraper = lms_service.scraper_service
+        bundle = scraper.auth_service.session_manager.load_session_bundle(
+            account_id, expiring_threshold_seconds=420
+        )
+        if bundle and not bundle.get('expiring_soon'):
+            return jsonify({
+                'success': True,
+                'warmed': False,
+                'status': 'already_warm',
+                'remaining_seconds': int(bundle.get('lms_time_remaining', 0)),
+            })
+
+        with scraper_trace('lms_session_warm', account_id=account_id, route='/lms/api/session/warm'):
+            if bundle and bundle.get('expiring_soon'):
+                scraper.invalidate_session_cache(account_id)
+            scraper._get_or_create_session(account_id)
+
+        return jsonify({
+            'success': True,
+            'warmed': True,
+            'status': 'warmed',
+        })
+    except CMSSurveyRequiredError:
+        return jsonify({
+            'success': False,
+            'survey_required': True,
+            'error': 'CMS_SURVEY_REQUIRED',
+        }), 200
+    except Exception as e:
+        logger.warning(f"LMS session warm failed for account {account_id}: {e}")
         return jsonify({'success': False, 'error': str(e)}), 500
 
 
@@ -1566,14 +1635,14 @@ def download_file(file_url):
         if not allowed:
             return jsonify(error='Invalid LMS file URL.'), 400
 
-        # Create an authenticated LMS session directly via the scraper service.
-        # This avoids going through _ensure_valid_session which raises
-        # LMSAuthenticationError/LMSSessionError that the blueprint error handlers
-        # redirect to /lms/setup.
+        # Reuse cached authenticated LMS session via the scraper service (single-flight).
         try:
             from app.services.lms_scraper_service import LMSScraperService
-            scraper = LMSScraperService()
-            lms_session = scraper._create_authenticated_session(account_id)
+            from app.utils.lms_logger import scraper_trace
+            with scraper_trace('lms_download_token', account_id=account_id, route='/lms/download'):
+                scraper = LMSScraperService()
+                get_sess = getattr(scraper, '_get_or_create_session', scraper._create_authenticated_session)
+                lms_session = get_sess(account_id)
         except Exception as auth_err:
             logger.error(f"Failed to establish LMS session for download: {auth_err}")
             flash('Could not authenticate with LMS. Please try again.', 'error')
@@ -2805,11 +2874,12 @@ def generate_upload_token():
         from app.services.lms_scraper_service import LMSScraperService
         scraper = LMSScraperService()
         req_data = request.get_json(silent=True) or {}
-        if req_data.get('refresh'):
-            scraper.invalidate_session_cache(account_id)
-            from app.services.lms_session_manager import LMSSessionManager
-            LMSSessionManager().clear_session(account_id)
-        lms_session = scraper._create_authenticated_session(account_id)
+        with scraper_trace('lms_upload_token', account_id=account_id, route='/lms/api/assignments/upload-token'):
+            if req_data.get('refresh'):
+                scraper.invalidate_session_cache(account_id)
+                from app.services.lms_session_manager import LMSSessionManager
+                LMSSessionManager().clear_session(account_id)
+            lms_session = scraper._get_or_create_session(account_id)
         
         from app.utils.download_token import generate_download_token
         cookies_dict = lms_session.cookies.get_dict()
@@ -3121,9 +3191,13 @@ def download_lecture_notes_zip():
         if not worker:
             return jsonify(success=False, error='File proxy is not configured.'), 503
 
-        # Create authenticated LMS session only to obtain cookies, never lecture bytes.
+        # Reuse authenticated LMS session only to obtain cookies, never lecture bytes.
         from app.services.lms_scraper_service import LMSScraperService
-        lms_session = LMSScraperService()._create_authenticated_session(account_id)
+        from app.utils.lms_logger import scraper_trace
+        with scraper_trace('lms_lecture_notes_zip_manifest', account_id=account_id, route='/lms/api/lecture-notes/download-zip'):
+            scraper = LMSScraperService()
+            get_sess = getattr(scraper, '_get_or_create_session', scraper._create_authenticated_session)
+            lms_session = get_sess(account_id)
         cookies = lms_session.cookies.get_dict()
         friendly_course_name = request.args.get('course_name') or course
         safe_course = re.sub(r'[^\w\- ]', '', friendly_course_name).strip().replace(' ', '_') or 'Course'

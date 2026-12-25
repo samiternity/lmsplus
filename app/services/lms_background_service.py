@@ -398,8 +398,8 @@ class LMSBackgroundService:
                     normalize_label(latest_semester_name) == normalize_label(latest_semester)):
                 raise ValueError('Readable semester information is required')
             
-            # Get all courses for the semester
-            courses = self.lms_service.get_assignments_courses_for_semester(
+            # Use courses directly from the options payload (LMS defaults to latest semester)
+            courses = options.get('courses') or self.lms_service.get_assignments_courses_for_semester(
                 account_id, latest_semester
             )
             

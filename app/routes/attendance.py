@@ -1,4 +1,5 @@
 import logging
+import os
 logger = logging.getLogger(__name__)
 
 from flask import Blueprint, render_template, request, session, flash, redirect, url_for, jsonify
@@ -6,12 +7,14 @@ from flask_login import login_required, current_user
 from app.utils.enhanced_scraper import scraper_manager
 from app.utils.data_manager import data_manager
 from app.utils.session_auth import is_account_authenticated
+from app.utils.lms_logger import scraper_trace
+from app.utils.limiter import limiter
 from app.services.attendance_change_tracker import AttendanceChangeTracker
 from app.services.attendance_updates_renderer import AttendanceUpdatesRenderer
 from app.services.notification_service import get_notification_service, record_scheduled_notification_error
 from app.models.notification_models import NotificationType, notification_preference_enabled
 import requests
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import random
 import time
 import re
@@ -309,8 +312,9 @@ def refresh_attendance():
                 'account_id': account_id
             }), 403
         
-        scraper = scraper_manager.get_scraper(active_account)
-        attendance_data = scraper.scrape_attendance(active_account.cms_username)
+        with scraper_trace('attendance_refresh', account_id=account_id, route='/attendance/refresh'):
+            scraper = scraper_manager.get_scraper(active_account)
+            attendance_data = scraper.scrape_attendance(active_account.cms_username)
         
         if attendance_data and 'courses' in attendance_data and not attendance_data.get('error'):
             flash('Attendance data refreshed successfully!', 'success')
@@ -533,12 +537,14 @@ def attendance_summary(code):
         detail_url = course.get('detail_url')
 
         # Fetch the summary using atomic edge macro priority
-        summary = scraper.scrape_attendance_summary(
-            detail_url=detail_url,
-            username=active_account.cms_username,
-            password=active_account.cms_password,
-            course_code=code
-        )
+        with scraper_trace('attendance_summary', account_id=account_id, route='/attendance/summary') as trace:
+            trace.set_fields(course=code, force_refresh=force_refresh)
+            summary = scraper.scrape_attendance_summary(
+                detail_url=detail_url,
+                username=active_account.cms_username,
+                password=active_account.cms_password,
+                course_code=code
+            )
 
         if summary is not None and summary not in ["STALE_TOKEN", "EXPIRED"]:
             _summary_cache[cache_key] = (summary, now_ts)
@@ -669,3 +675,153 @@ def attendance_summary(code):
         logger.warning(f"Error fetching attendance summary: {e}")
         flash('An error occurred while fetching the summary.', 'error')
         return redirect(url_for('attendance.attendance'))
+
+
+def _parse_snapshot_age_seconds(last_updated_str) -> float:
+    """Return age in seconds of a snapshot timestamp, or +inf if missing/unparseable."""
+    if not last_updated_str or not isinstance(last_updated_str, str):
+        return float('inf')
+    s = last_updated_str.strip()
+    try:
+        if s.endswith('Z'):
+            dt = datetime.fromisoformat(s.replace('Z', '+00:00'))
+        elif re.search(r'[+-]\d{2}:\d{2}$', s):
+            dt = datetime.fromisoformat(s)
+        else:
+            # Naive timestamps from Bahria CMS are PKT (UTC+5)
+            dt = datetime.fromisoformat(s).replace(tzinfo=timezone(timedelta(hours=5)))
+        return max(0.0, (datetime.now(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds())
+    except Exception:
+        return float('inf')
+
+
+def _snapshot_age_seconds(prev_snapshot: dict, unified: dict) -> float:
+    """Return age in seconds of the freshest attendance snapshot timestamp."""
+    candidates = [
+        (prev_snapshot or {}).get('last_updated'),
+        (prev_snapshot or {}).get('scraped_at'),
+        (unified or {}).get('last_updated'),
+    ]
+    ages = [_parse_snapshot_age_seconds(ts) for ts in candidates if ts]
+    return min(ages) if ages else float('inf')
+
+
+def _attendance_fingerprint(attendance_data: dict) -> dict:
+    courses = (attendance_data or {}).get('courses') or []
+    return {
+        str(c.get('code') or c.get('name') or ''): (
+            int(c.get('total_classes') or 0),
+            int(c.get('attended_classes') or 0),
+            int(c.get('absences') or 0),
+        )
+        for c in courses
+    }
+
+
+_bg_refresh_inflight = set()
+_bg_refresh_inflight_lock = __import__('threading').Lock()
+
+
+@attendance_bp.route('/attendance/api/background-refresh', methods=['POST'])
+@login_required
+@limiter.limit("6 per minute")
+def background_refresh_attendance():
+    """Silently refresh stale attendance snapshot after initial snapshot paint.
+
+    Returns immediately without hitting CMS if the cached snapshot is younger than
+    ATTENDANCE_BG_REFRESH_MINUTES (default 30 min) or a refresh is already in flight.
+    Acquires the shared per-account CMS/LMS lock before scraping so background
+    attendance refresh and LMS session warming never log into CMS concurrently.
+    """
+    account_id = None
+    claimed_inflight = False
+    try:
+        active_account = current_user.get_active_account()
+        if not active_account:
+            return jsonify({'success': False, 'error': 'No CMS account found'}), 400
+
+        account_id = active_account.account_id
+        if not is_account_authenticated(account_id):
+            return jsonify({'success': False, 'requires_auth': True}), 403
+
+        threshold_minutes = int(os.environ.get('ATTENDANCE_BG_REFRESH_MINUTES', '30'))
+        threshold_seconds = max(60, threshold_minutes * 60)
+
+        unified = data_manager.get_unified_dashboard(account_id) or {}
+        prev_snapshot = unified.get('attendance_snapshot') or {}
+        age_seconds = _snapshot_age_seconds(prev_snapshot, unified)
+
+        force = request.args.get('force', 'false').lower() == 'true'
+        if not force and prev_snapshot.get('courses') and age_seconds < threshold_seconds:
+            return jsonify({
+                'success': True,
+                'refreshed': False,
+                'fresh': True,
+                'changed': False,
+                'age_seconds': int(age_seconds),
+            })
+
+        with _bg_refresh_inflight_lock:
+            if account_id in _bg_refresh_inflight:
+                return jsonify({
+                    'success': True,
+                    'refreshed': False,
+                    'in_progress': True,
+                    'changed': False,
+                })
+            _bg_refresh_inflight.add(account_id)
+            claimed_inflight = True
+
+        prev_fp = _attendance_fingerprint(prev_snapshot)
+
+        from app.services.lms_scraper_service import LMSScraperService
+        account_cms_lock = LMSScraperService._get_account_lock(account_id)
+
+        with account_cms_lock:
+            # Re-check freshness after waiting on any concurrent CMS/LMS login
+            if not force:
+                refreshed_unified = data_manager.get_unified_dashboard(account_id) or {}
+                refreshed_snap = refreshed_unified.get('attendance_snapshot') or {}
+                refreshed_age = _snapshot_age_seconds(refreshed_snap, refreshed_unified)
+                if refreshed_snap.get('courses') and refreshed_age < threshold_seconds:
+                    return jsonify({
+                        'success': True,
+                        'refreshed': False,
+                        'fresh': True,
+                        'changed': False,
+                        'age_seconds': int(refreshed_age),
+                    })
+
+            with scraper_trace('attendance_bg_refresh', account_id=account_id, route='/attendance/api/background-refresh') as trace:
+                trace.set_fields(prev_age_seconds=int(age_seconds) if age_seconds != float('inf') else None)
+                scraper = scraper_manager.get_scraper(active_account)
+                fresh_data = scraper.scrape_attendance(active_account.cms_username)
+
+        if not fresh_data or 'courses' not in fresh_data or fresh_data.get('error'):
+            return jsonify({'success': False, 'refreshed': False, 'error': 'CMS refresh unavailable'}), 200
+
+        fresh_data = normalize_attendance_policy_metrics(fresh_data)
+        new_fp = _attendance_fingerprint(fresh_data)
+        changed = new_fp != prev_fp
+
+        global _summary_cache
+        if '_summary_cache' in globals():
+            prefix = f"{account_id}_"
+            for k in [k for k in _summary_cache.keys() if k.startswith(prefix)]:
+                _summary_cache.pop(k, None)
+
+        return jsonify({
+            'success': True,
+            'refreshed': True,
+            'fresh': True,
+            'changed': changed,
+            'overall_percentage': fresh_data.get('overall_percentage'),
+            'last_updated': fresh_data.get('last_updated'),
+        })
+    except Exception as e:
+        logger.warning(f"Background attendance refresh error: {e}")
+        return jsonify({'success': False, 'refreshed': False, 'error': str(e)}), 200
+    finally:
+        if claimed_inflight and account_id:
+            with _bg_refresh_inflight_lock:
+                _bg_refresh_inflight.discard(account_id)

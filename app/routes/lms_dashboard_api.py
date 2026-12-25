@@ -14,7 +14,7 @@ from app.services.lms_dashboard_service import LMSDashboardService
 from app.services.lms_service import LMSService
 from app.services.lms_background_service import get_background_service
 from app.services.lms_cache_service import get_cache_service
-from app.utils.lms_logger import log_info, log_warning, log_error, log_user_activity, log_performance
+from app.utils.lms_logger import log_info, log_warning, log_error, log_user_activity, log_performance, scraper_trace
 from app.utils.limiter import limiter
 
 # Configure logging
@@ -157,9 +157,15 @@ def get_pending_assignments():
                 force_refresh=force_refresh, client_version=client_version)
         
         # Get widget data from dashboard service
-        widget_data = dashboard_service.get_pending_assignments_widget_data(
-            account_id, force_refresh=force_refresh, min_version=client_version
-        )
+        with scraper_trace(
+            'lms_pending_assignments',
+            account_id=account_id,
+            route='/lms/api/dashboard/pending-assignments',
+        ) as trace:
+            trace.set_fields(force_refresh=force_refresh)
+            widget_data = dashboard_service.get_pending_assignments_widget_data(
+                account_id, force_refresh=force_refresh, min_version=client_version
+            )
 
         # Fire assignment notifications using only pending + missed assignments.
         # Using all_assignments would notify for submitted/graded work too.

@@ -140,29 +140,52 @@ def get_proxy_manager() -> FirestoreProxyManager:
         _proxy_manager = FirestoreProxyManager()
     return _proxy_manager
 
-def log_proxy_telemetry(worker_url: str, target_url: str, latency_ms: float, status_code: int):
+def log_proxy_telemetry(
+    worker_url: str,
+    target_url: str,
+    latency_ms: float,
+    status_code: int,
+    *,
+    edge_colo: str = None,
+    operation: str = None,
+):
     """
     Emit a strictly structured JSON string to stdout for Google Cloud Logging.
-    Implements intelligent sampling to stay well below GCP limits.
+    Implements environment-aware tail sampling to stay well below GCP free-tier limits.
     """
     import json
+    import os
     import sys
     import random
-    
+    import urllib.parse
+    from app.config import get_config
+
     success = status_code < 400
-    
-    # INTELLIGENT SAMPLING
-    # Sample 5% of successes, but 100% of failures
-    sample_rate = 0.05 if success else 1.0
-    if random.random() > sample_rate:
+    cfg = get_config()
+    slow_ms = float(os.environ.get("SCRAPER_TELEMETRY_SLOW_MS", "2000"))
+
+    if not success or latency_ms >= slow_ms or cfg.is_testing:
+        sample_rate = 1.0
+    else:
+        default_rate = 0.05 if cfg.is_production else 1.0
+        try:
+            sample_rate = float(os.environ.get("PROXY_TELEMETRY_SAMPLE_RATE", str(default_rate)))
+        except ValueError:
+            sample_rate = default_rate
+
+    if sample_rate < 1.0 and random.random() > sample_rate:
         return
 
-    # Extract just the hostname for cleaner analytics (e.g., 'cloudflare', 'vercel')
-    import urllib.parse
     parsed_worker = urllib.parse.urlparse(worker_url)
     worker_host = parsed_worker.netloc if parsed_worker.netloc else worker_url
 
+    # Unwrap proxied ?url=... so target_host reflects the actual upstream university host.
+    real_target = target_url
     parsed_target = urllib.parse.urlparse(target_url)
+    qs = urllib.parse.parse_qs(parsed_target.query)
+    if "url" in qs and qs["url"]:
+        real_target = urllib.parse.unquote(qs["url"][0])
+        parsed_target = urllib.parse.urlparse(real_target)
     target_host = parsed_target.netloc if parsed_target.netloc else "unknown"
 
     telemetry = {
@@ -173,9 +196,13 @@ def log_proxy_telemetry(worker_url: str, target_url: str, latency_ms: float, sta
         "status_code": status_code,
         "target_host": target_host,
         "success": success,
-        "sample_rate": sample_rate # Useful if you want to multiply log counts by 10 in GCP to estimate true total
+        "sample_rate": sample_rate,
     }
-    
+    if edge_colo:
+        telemetry["edge_colo"] = edge_colo
+    if operation:
+        telemetry["operation"] = operation
+
     # Using print to sys.stdout guarantees Cloud Run sees it as raw JSON
     # without any Python logging prefixes corrupting the JSON parsing.
     print(json.dumps(telemetry), flush=True, file=sys.stdout)

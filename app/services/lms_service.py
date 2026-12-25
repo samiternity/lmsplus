@@ -343,6 +343,19 @@ class LMSService:
         self._cache_quizzes(account_id, quizzes, semester_code, course_code)
         return quizzes
 
+    def get_cached_options(self, account_id: str, kind: str) -> Optional[Dict[str, Any]]:
+        """Non-blocking lookup for cached semester/course dropdown options (0 upstream calls)."""
+        if not account_id or kind not in ('assignments', 'lecture_notes'):
+            return None
+        cache_key = f"{kind}_options:{account_id}"
+        cached = self._memory_cache.get(cache_key)
+        if not cached:
+            return None
+        expires_at, options = cached
+        if datetime.now() < expires_at and options and options.get('semesters'):
+            return options
+        return None
+
     @handle_service_errors("get_lecture_notes_options")
     def get_lecture_notes_options(self, account_id: str) -> Dict[str, Any]:
         """
@@ -395,12 +408,21 @@ class LMSService:
         log_info(f"Getting courses for semester {semester_code}",
                 account_id=account_id, operation="get_lecture_notes_courses_for_semester",
                 semester_code=semester_code)
-        
+
+        cache_key = f"lecture_notes_courses:{account_id}:{semester_code}"
+        cached = self._memory_cache.get(cache_key)
+        if cached:
+            expires_at, cached_courses = cached
+            if datetime.now() < expires_at:
+                return cached_courses
+
         # Ensure valid session
         self._ensure_valid_session(account_id)
         
         # Get courses from scraper
         courses = self.scraper_service.get_lecture_notes_courses_for_semester(account_id, semester_code)
+        if courses:
+            self._memory_cache[cache_key] = (datetime.now() + timedelta(hours=6), courses)
         
         log_info(f"Retrieved {len(courses)} courses for semester {semester_code}",
                 account_id=account_id, operation="get_lecture_notes_courses_for_semester")
@@ -459,12 +481,21 @@ class LMSService:
         log_info(f"Getting courses for assignments, semester {semester_code}",
                 account_id=account_id, operation="get_assignments_courses_for_semester",
                 semester_code=semester_code)
-        
+
+        cache_key = f"assignments_courses:{account_id}:{semester_code}"
+        cached = self._memory_cache.get(cache_key)
+        if cached:
+            expires_at, cached_courses = cached
+            if datetime.now() < expires_at:
+                return cached_courses
+
         # Ensure valid session
         self._ensure_valid_session(account_id)
         
         # Get courses from scraper
         courses = self.scraper_service.get_assignments_courses_for_semester(account_id, semester_code)
+        if courses:
+            self._memory_cache[cache_key] = (datetime.now() + timedelta(hours=6), courses)
         
         log_info(f"Retrieved {len(courses)} courses for semester {semester_code}",
                 account_id=account_id, operation="get_assignments_courses_for_semester")
@@ -936,24 +967,30 @@ class LMSService:
  
     def _ensure_valid_session(self, account_id: str):
         """
-        Ensure user has valid LMS session, refresh if needed.
-        
-        Args:
-            account_id: Account ID
-            
-        Raises:
-            LMSServiceError: When session validation/refresh fails
+        Ensure CMS credentials exist for the account without burning multiple Firestore reads.
+        Actual LMS session validity and re-authentication are managed by LMSScraperService.
         """
         try:
-            if not self.auth_service.is_session_valid(account_id):
-                logger.info(f"Session invalid for account {account_id}, attempting refresh")
-                
-                if not self.auth_service.refresh_session(account_id):
-                    raise LMSServiceError("Session expired and refresh failed. Please re-authenticate.")
-                
-                logger.debug(f"Session refreshed successfully for account {account_id}")
-            
-        except CMSSurveyRequiredError:
+            # Fast path: use already-loaded Flask current_user (0 Firestore queries)
+            try:
+                from flask import has_request_context
+                from flask_login import current_user
+                if has_request_context() and getattr(current_user, 'is_authenticated', False):
+                    active = current_user.get_active_account()
+                    if active and active.account_id == account_id:
+                        if active.cms_username and active.cms_password:
+                            return
+                        raise LMSServiceError("CMS credentials are not configured.")
+            except LMSServiceError:
+                raise
+            except Exception:
+                pass
+
+            # Background/non-request path: single credential existence check
+            if not self.auth_service.has_credentials(account_id):
+                raise LMSServiceError("CMS credentials are not configured. Please re-authenticate.")
+
+        except (CMSSurveyRequiredError, LMSServiceError):
             raise
         except LMSSessionError as e:
             logger.error(f"Session error for account {account_id}: {e}")
@@ -1161,115 +1198,48 @@ class LMSService:
         except Exception as e:
             logger.warning(f"Error caching lecture notes: {e}")
     
+    def _persistent_cache_key(self, account_id: str, data_type: str,
+                              semester: Optional[str] = None, course: Optional[str] = None) -> str:
+        parts = ['lms_persist', account_id, data_type]
+        if semester:
+            parts.append(semester)
+        if course:
+            parts.append(course)
+        return ':'.join(parts)
+
     def _load_persistent_cache(self, account_id: str, data_type: str, 
                               semester: Optional[str] = None, course: Optional[str] = None,
                               allow_stale: bool = False) -> Optional[LMSCache]:
-        """
-        Load cache data from persistent storage.
-        
-        Args:
-            account_id: Account ID
-            data_type: Type of data
-            semester: Optional semester
-            course: Optional course
-            allow_stale: Whether to return stale (expired) data
-            
-        Returns:
-            LMSCache object or None if not found/expired (unless allow_stale=True)
-        """
+        """Load cached LMS course data from LMSCacheService (local memory + disk, zero Firestore I/O)."""
         try:
-            # Get user and CMS account
-            user, cms_account = self._get_user_and_cms_account(account_id)
-            if not user or not cms_account:
+            from app.services.lms_cache_service import get_cache_service
+            cache_key = self._persistent_cache_key(account_id, data_type, semester, course)
+            cached = get_cache_service().get(cache_key, allow_stale=allow_stale)
+            if not cached:
                 return None
-            
-            # Get LMS cache data from account
-            lms_cache_data = getattr(cms_account, 'lms_cache', {})
-            
-            # Build cache key for lookup
-            cache_key_parts = [data_type]
-            if semester:
-                cache_key_parts.append(semester)
-            if course:
-                cache_key_parts.append(course)
-            
-            cache_lookup_key = ":".join(cache_key_parts)
-            
-            # Look for matching cache entry
-            if cache_lookup_key in lms_cache_data:
-                cache_data = lms_cache_data[cache_lookup_key]
-                cache_entry = LMSCache.from_dict(cache_data)
-                
-                # Check if cache is valid or if we allow stale
-                if allow_stale or cache_entry.is_valid():
-                    logger.debug(f"Loaded persistent cache (stale={not cache_entry.is_valid()}): {cache_lookup_key}")
-                    return cache_entry
-                else:
-                    # Remove expired cache only if we're not allowing stale reads
-                    # Actually, if we're not allowing stale reads, we can remove it.
-                    # But if we MIGHT want it later for a fallback, maybe we shouldn't delete it on read?
-                    # The original behavior deleted it. 
-                    # Optimization: Don't delete on read failure here, rely on explicit cleanup.
-                    # Or keep deletion if allow_stale is False (current behavior).
-                    
-                    # Remove expired cache
-                    del lms_cache_data[cache_lookup_key]
-                    cms_account.lms_cache = lms_cache_data
-                    user.save()
-                    logger.debug(f"Removed expired persistent cache: {cache_lookup_key}")
-            
+            raw_entry, _ = cached
+            if not isinstance(raw_entry, dict):
+                return None
+            cache_entry = LMSCache.from_dict(raw_entry)
+            if allow_stale or cache_entry.is_valid():
+                return cache_entry
             return None
-            
         except Exception as e:
             logger.warning(f"Error loading persistent cache: {e}")
             return None
     
     def _save_persistent_cache(self, cache_entry: LMSCache):
-        """
-        Save cache data to persistent storage.
-        
-        Args:
-            cache_entry: Cache entry to save
-        """
+        """Save cached LMS course data to LMSCacheService (never bloat users/{id} in Firestore)."""
         try:
-            # Get user and CMS account
-            user, cms_account = self._get_user_and_cms_account(cache_entry.account_id)
-            if not user or not cms_account:
-                logger.warning(f"User or CMS account not found for cache save: {cache_entry.account_id}")
-                return
-            
-            # Get existing cache data
-            lms_cache_data = getattr(cms_account, 'lms_cache', {})
-            
-            # Build cache key
-            cache_key_parts = [cache_entry.data_type]
-            if cache_entry.semester:
-                cache_key_parts.append(cache_entry.semester)
-            if cache_entry.course:
-                cache_key_parts.append(cache_entry.course)
-            
-            cache_key = ":".join(cache_key_parts)
-            
-            # Store cache entry
-            lms_cache_data[cache_key] = cache_entry.to_dict()
-            
-            # Limit cache size
-            if len(lms_cache_data) > self.cache_config['max_cache_entries']:
-                # Remove oldest entries
-                sorted_entries = sorted(
-                    lms_cache_data.items(),
-                    key=lambda x: x[1].get('cached_at', ''),
-                    reverse=True
-                )
-                # Keep only the most recent entries
-                lms_cache_data = dict(sorted_entries[:self.cache_config['max_cache_entries']])
-            
-            # Save back to account
-            cms_account.lms_cache = lms_cache_data
-            user.save()
-            
-            logger.debug(f"Saved persistent cache: {cache_key}")
-            
+            from app.services.lms_cache_service import get_cache_service
+            cache_key = self._persistent_cache_key(
+                cache_entry.account_id, cache_entry.data_type, cache_entry.semester, cache_entry.course
+            )
+            ttl = cache_entry.expires_at - datetime.now()
+            if ttl.total_seconds() <= 0:
+                ttl = self.cache_config['default_timeout']
+            get_cache_service().set(cache_key, cache_entry.to_dict(), ttl=ttl)
+            logger.debug(f"Saved local persistent cache: {cache_key}")
         except Exception as e:
             logger.warning(f"Error saving persistent cache: {e}")
     
@@ -2074,8 +2044,8 @@ class LMSService:
                 # The actual LMS deletion will be implemented when we have the IDs from scraping
                 return True
             
-            # Create authenticated session
-            session = self.scraper_service._create_authenticated_session(account_id)
+            # Reuse cached session via single-flight cache
+            session = self.scraper_service._get_or_create_session(account_id)
             
             # IDs from scraper are already base64-encoded, use them directly
             # The LMS server expects base64-encoded IDs
@@ -2155,8 +2125,8 @@ class LMSService:
                 # Return False to indicate upload didn't happen
                 return False
             
-            # Create authenticated session
-            session = self.scraper_service._create_authenticated_session(account_id)
+            # Reuse cached session via single-flight cache
+            session = self.scraper_service._get_or_create_session(account_id)
             
             import base64
             

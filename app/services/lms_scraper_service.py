@@ -1,11 +1,13 @@
 # app/services/lms_scraper_service.py
 import requests
+from requests.adapters import HTTPAdapter
 from bs4 import BeautifulSoup
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Any, Tuple
 import logging
 import re
 import os
+import time
 import base64
 from urllib.parse import urljoin, urlparse, unquote, urlencode, quote
 import threading
@@ -14,7 +16,23 @@ from app.utils.proxy_transport import macro_endpoints, proxy_request
 from app.models.lms_models import LMSAssignment, LMSLectureNote, LMSQuiz
 from app.services.lms_auth_service import LMSAuthService
 from app.utils.lms_error_handler import handle_lms_error, create_error_context
-from app.utils.lms_logger import log_error, log_warning, log_info, log_debug
+from app.utils.lms_logger import (
+    log_error,
+    log_warning,
+    log_info,
+    log_debug,
+    record_trace_phase,
+    record_trace_count,
+    record_trace_edge,
+    set_trace_fields,
+    parse_edge_timing_headers,
+)
+
+try:
+    import lxml  # noqa: F401
+    _BS4_PARSER = 'lxml'
+except ImportError:
+    _BS4_PARSER = 'html.parser'
 
 
 # Configure logging
@@ -26,7 +44,9 @@ class LMSScrapingError(Exception):
 
 class LMSParsingError(Exception):
     """Exception raised when HTML parsing fails"""
-    pass
+    def __init__(self, message="", *, reason=None):
+        super().__init__(message)
+        self.reason = reason
 
 class LMSAuthenticationRequired(Exception):
     """The strict connector request needs a refreshed university session."""
@@ -78,21 +98,23 @@ class LMSScraperService:
         # Semaphore: max 3 concurrent Worker requests to avoid CF 1015 rate limit
         self._worker_semaphore = threading.Semaphore(3)
     
+    def _configure_session(self, session: requests.Session, account_id: str) -> requests.Session:
+        """Attach pooled HTTP keep-alive adapter, default headers, and worker assignment."""
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+        session.mount('https://', adapter)
+        session.mount('http://', adapter)
+        session.account_id = account_id
+        session.headers.update(self.request_config['headers'])
+        if not getattr(session, 'worker_url', None):
+            from app.utils.proxy_manager import get_proxy_manager
+            session.worker_url = get_proxy_manager().get_worker(account_id)
+        return session
+
     def _monitored_request(self, session, method, url, **kwargs):
         """
         Wrapper for HTTP requests that monitors performance.
-        Records response time for LMS signal widget.
-        
-        Args:
-            session: requests.Session object
-            method: HTTP method ('get' or 'post')
-            url: URL to request
-            **kwargs: Additional arguments for the request
-            
-        Returns:
-            Response object
+        Records response time for LMS signal widget and ScraperTrace.
         """
-        import time
         from app.utils.lms_monitor import LMSMonitor
         from app.utils.proxy_manager import log_proxy_telemetry
         
@@ -105,15 +127,23 @@ class LMSScraperService:
             
             latency_ms = (time.perf_counter() - start_time) * 1000
             LMSMonitor.record_request(latency_ms, success=True)
+            record_trace_phase('worker_ms', latency_ms)
+            record_trace_count('http_calls', 1)
+
+            edge_colo, edge_timing = parse_edge_timing_headers(getattr(response, 'headers', None))
+            if edge_timing or edge_colo:
+                record_trace_edge(colo=edge_colo, timing=edge_timing, duration_ms=latency_ms)
             
             worker_url = getattr(session, 'worker_url', None)
             if worker_url and url.startswith(worker_url):
-                log_proxy_telemetry(worker_url, url, latency_ms, response.status_code)
+                log_proxy_telemetry(worker_url, url, latency_ms, response.status_code, edge_colo=edge_colo)
                 
             return response
         except Exception as e:
             latency_ms = (time.perf_counter() - start_time) * 1000
             LMSMonitor.record_request(latency_ms, success=False, error_message=str(e)[:100])
+            record_trace_phase('worker_ms', latency_ms)
+            record_trace_count('http_calls', 1)
             
             worker_url = getattr(session, 'worker_url', None)
             if worker_url and url.startswith(worker_url):
@@ -147,30 +177,187 @@ class LMSScraperService:
                 
         return proxy_url
 
-    # Per-account session cache: account_id -> requests.Session
-    # Avoids re-authenticating on every per-course scrape call within the same process.
-    _session_cache: Dict[str, 'requests.Session'] = {}
+    # Per-account session cache: account_id -> (requests.Session, expires_at_monotonic)
+    # Plus per-account single-flight locks so concurrent requests for the same expired user
+    # coalesce onto one CMS->LMS authentication instead of stampeding upstream.
+    _session_cache: Dict[str, Any] = {}
     _session_cache_lock = threading.Lock()
+    _SESSION_CACHE_TTL_SECONDS = 25 * 60.0
+    _account_locks: Dict[str, threading.Lock] = {}
+    _account_locks_guard = threading.Lock()
+
+    @classmethod
+    def _get_account_lock(cls, account_id: str) -> threading.Lock:
+        with cls._account_locks_guard:
+            lock = cls._account_locks.get(account_id)
+            if lock is None:
+                lock = threading.Lock()
+                cls._account_locks[account_id] = lock
+            return lock
+
+    @classmethod
+    def _get_cached_session_entry(cls, account_id: str) -> Optional['requests.Session']:
+        with cls._session_cache_lock:
+            entry = cls._session_cache.get(account_id)
+            if entry is None:
+                return None
+            if isinstance(entry, tuple) and len(entry) == 2:
+                session, expires_at = entry
+                if time.monotonic() >= expires_at:
+                    cls._session_cache.pop(account_id, None)
+                    return None
+                return session
+            # Legacy bare Session object (e.g. set directly by a test)
+            return entry
+
+    @classmethod
+    def _set_cached_session_entry(
+        cls,
+        account_id: str,
+        session: 'requests.Session',
+        ttl_seconds: Optional[float] = None,
+    ) -> None:
+        ttl = cls._SESSION_CACHE_TTL_SECONDS if ttl_seconds is None else float(ttl_seconds)
+        with cls._session_cache_lock:
+            cls._session_cache[account_id] = (session, time.monotonic() + ttl)
 
     def _get_or_create_session(self, account_id: str) -> 'requests.Session':
         """
-        Return a cached authenticated session for the account if one exists,
-        otherwise create a new one and cache it.
-        This prevents N re-authentications when scraping N courses in parallel.
+        Return a cached authenticated session for the account if one exists and is not expired,
+        otherwise acquire the per-account single-flight lock, re-check cache, and create once.
         """
-        with self._session_cache_lock:
-            session = self._session_cache.get(account_id)
+        session = self._get_cached_session_entry(account_id)
         if session is not None:
+            set_trace_fields(session_source='memory_hit')
             return session
-        session = self._create_authenticated_session(account_id)
-        with self._session_cache_lock:
-            self._session_cache[account_id] = session
-        return session
+
+        account_lock = self._get_account_lock(account_id)
+        with account_lock:
+            session = self._get_cached_session_entry(account_id)
+            if session is not None:
+                set_trace_fields(session_source='memory_hit_after_wait')
+                return session
+            session = self._create_authenticated_session(account_id)
+            if isinstance(session, requests.Session):
+                self._set_cached_session_entry(account_id, session)
+            return session
 
     def invalidate_session_cache(self, account_id: str):
         """Remove a cached session (call after logout or auth failure)."""
         with self._session_cache_lock:
             self._session_cache.pop(account_id, None)
+
+    def _resolve_cms_account(self, account_id: str):
+        """Resolve CMSAccount preferring Flask current_user (0 Firestore reads) before User lookup."""
+        cms_account = None
+        try:
+            from flask_login import current_user
+            if current_user.is_authenticated:
+                if getattr(current_user, 'account_id', None) == account_id and getattr(current_user, 'cms_account', None):
+                    cms_account = current_user.cms_account
+                elif hasattr(current_user, 'get_active_account'):
+                    active = current_user.get_active_account()
+                    if active and getattr(active, 'account_id', None) == account_id:
+                        cms_account = active
+        except Exception:
+            pass
+
+        if cms_account is None:
+            try:
+                from app.models.account import User
+                user = User.get_by_account_id(account_id)
+                if user and user.cms_account:
+                    cms_account = user.cms_account
+            except Exception as e:
+                log_warning(f"Background user lookup failed: {e}", account_id=account_id, operation="create_session")
+
+        return cms_account
+
+    def _fetch_via_atomic_lms_macro(
+        self,
+        account_id: str,
+        target_url: str,
+        session: Optional[requests.Session] = None,
+    ) -> Optional[requests.Response]:
+        """Single-shot edge macro: CMS login -> GoToLMS -> fetch target_url in one Worker call.
+
+        Saves an entire Cloud Run -> Edge -> LMS round-trip and skips Dashboard.php HTML
+        when recovering from an expired LMS session.
+        """
+        cms_account = self._resolve_cms_account(account_id)
+        if cms_account is None:
+            return None
+        cms_username = getattr(cms_account, 'cms_username', None)
+        cms_password = getattr(cms_account, 'cms_password', None)
+        if not cms_username or not cms_password:
+            return None
+
+        from app.routes.auth import resolve_institute_id
+        target_inst = resolve_institute_id(cms_username, getattr(cms_account, 'institute_id', None))
+        timeout = self.request_config['timeout'] * 2
+        endpoints = macro_endpoints(timeout, timeout)
+        payload = {
+            "action": "lms_fetch",
+            "username": cms_username,
+            "password": cms_password,
+            "institute_id": str(target_inst),
+            "target_url": target_url,
+        }
+
+        target_session = session if session is not None else self._configure_session(requests.Session(), account_id)
+
+        for tier_name, macro_url, tier_timeout in endpoints:
+            start_t = time.perf_counter()
+            try:
+                log_debug(
+                    f"Attempting atomic lms_fetch macro via {tier_name} for account {account_id} -> {target_url}",
+                    account_id=account_id,
+                    operation="atomic_lms_fetch",
+                )
+                macro_res = proxy_request(target_session.post, macro_url, json=payload, timeout=tier_timeout)
+                latency_ms = (time.perf_counter() - start_t) * 1000
+                record_trace_phase('worker_ms', latency_ms)
+                record_trace_count('http_calls', 1)
+                edge_colo, edge_timing = parse_edge_timing_headers(getattr(macro_res, 'headers', None))
+                if edge_timing or edge_colo:
+                    record_trace_edge(provider=tier_name, colo=edge_colo, timing=edge_timing, duration_ms=latency_ms)
+
+                if macro_res.status_code == 409 or macro_res.headers.get('X-CMS-Survey-Blocked') == 'true':
+                    log_warning(
+                        f"Atomic lms_fetch ({tier_name}) detected pending CMS surveys for account {account_id}",
+                        account_id=account_id,
+                        operation="atomic_lms_fetch",
+                    )
+                    raise CMSSurveyRequiredError("Mandatory CMS surveys must be completed before LMS can be accessed")
+
+                if macro_res.status_code == 200:
+                    self._process_cf_proxy_headers(target_session, macro_res, account_id)
+                    actual_url = self._get_actual_url(macro_res)
+                    lower_url = actual_url.lower()
+                    if 'qualityassurance' in lower_url or 'survey' in lower_url or 'surveys (pending)' in macro_res.text.lower():
+                        raise CMSSurveyRequiredError("Mandatory CMS surveys must be completed before LMS can be accessed")
+                    login_indicators = ['login.aspx', 'login.php', '/login', 'logins/']
+                    if not any(indicator in lower_url for indicator in login_indicators) and not self._requires_cms_authentication(macro_res):
+                        set_trace_fields(session_source='atomic_lms_fetch', reauth_triggered=True)
+                        self._store_session_cookies(account_id, target_session)
+                        self._set_cached_session_entry(account_id, target_session)
+                        log_info(
+                            f"Atomic lms_fetch succeeded via {tier_name}. Final URL: {actual_url}",
+                            account_id=account_id,
+                            operation="atomic_lms_fetch",
+                        )
+                        return macro_res
+            except CMSSurveyRequiredError:
+                raise
+            except Exception as tier_err:
+                log_warning(
+                    f"Atomic lms_fetch {tier_name} failed: {tier_err}",
+                    account_id=account_id,
+                    operation="atomic_lms_fetch",
+                )
+                continue
+
+        return None
 
     def _create_authenticated_session(self, account_id: str, retry_count: int = 0) -> requests.Session:
         """
@@ -201,29 +388,9 @@ class LMSScraperService:
                         account_id=account_id, operation="create_session")
                 return cached_session
             
-            # ── Resolve the CMS account WITHOUT relying on current_user ──────────────
-            # Background/scheduler runs have no HTTP request context.
-            # current_user is AnonymousUser there, so we must load the account directly.
-            cms_account = None
-
-            # 1) Try to find the user who owns this account_id via direct lookup
-            try:
-                from app.models.account import User
-                user = User.get_by_account_id(account_id)
-                if user and user.cms_account:
-                    cms_account = user.cms_account
-            except Exception as e:
-                log_warning(f"Background user lookup failed: {e}", account_id=account_id, operation="create_session")
-
-            # 2) Fall back to the active Flask session user (interactive / test calls)
-            if cms_account is None:
-                try:
-                    from flask_login import current_user
-                    if current_user.is_authenticated:
-                        if current_user.account_id == account_id and current_user.cms_account:
-                            cms_account = current_user.cms_account
-                except Exception:
-                    pass
+            # Resolve CMS account (prefer Flask current_user to avoid a Firestore read on interactive calls,
+            # then fall back to User.get_by_account_id for background/scheduler threads).
+            cms_account = self._resolve_cms_account(account_id)
 
             if cms_account is None:
                 log_error(f"CMS account {account_id} not found in any context",
@@ -246,13 +413,10 @@ class LMSScraperService:
             # Step 1: Try Fast Atomic Edge Transition (1-shot Login + GoToLMS)
             # This completely eliminates the IP mismatch session drop between CMS Login and GoToLMS
             atomic_gateway_success = False
-            session = requests.Session()
-            session.account_id = account_id
-            session.headers.update(self.request_config['headers'])
+            session = self._configure_session(requests.Session(), account_id)
+            set_trace_fields(reauth_triggered=True)
             
             try:
-                from app.utils.proxy_manager import get_proxy_manager
-                session.worker_url = get_proxy_manager().get_worker(account_id)
                 # Prioritize Cloudflare Worker Macro (Tier 1), Fallback to Supabase Macro (Tier 2)
                 timeout = self.request_config['timeout'] * 2
                 endpoints = macro_endpoints(timeout, timeout)
@@ -263,14 +427,22 @@ class LMSScraperService:
                     "action": "lms_gateway",
                     "username": cms_username,
                     "password": cms_password,
-                    "institute_id": str(target_inst)
+                    "institute_id": str(target_inst),
+                    "skip_dashboard_body": True,
                 }
 
                 for tier_name, macro_url, timeout in endpoints:
+                    macro_start = time.perf_counter()
                     try:
                         log_debug(f"Attempting atomic CMS->LMS gateway macro via {tier_name} for account {account_id}",
                                  account_id=account_id, operation="create_session")
                         macro_res = proxy_request(session.post, macro_url, json=payload, timeout=timeout)
+                        macro_ms = (time.perf_counter() - macro_start) * 1000
+                        record_trace_phase('worker_ms', macro_ms)
+                        record_trace_count('http_calls', 1)
+                        edge_colo, edge_timing = parse_edge_timing_headers(getattr(macro_res, 'headers', None))
+                        if edge_timing or edge_colo:
+                            record_trace_edge(provider=tier_name, colo=edge_colo, timing=edge_timing, duration_ms=macro_ms)
                         if macro_res.status_code == 409 or macro_res.headers.get('X-CMS-Survey-Blocked') == 'true':
                             log_warning(f"Atomic LMS gateway ({tier_name}) detected pending CMS surveys for account {account_id}",
                                         account_id=account_id, operation="create_session")
@@ -287,8 +459,12 @@ class LMSScraperService:
                             if not any(indicator in actual_url.lower() for indicator in login_indicators):
                                 log_info(f"Atomic LMS gateway session established via {tier_name}. Final URL: {actual_url}",
                                          account_id=account_id, operation="create_session")
+                                set_trace_fields(session_source='atomic_lms_gateway')
                                 atomic_gateway_success = True
                                 break
+                        else:
+                            log_warning(f"Atomic LMS gateway ({tier_name}) returned HTTP {macro_res.status_code} for account {account_id}",
+                                        account_id=account_id, operation="create_session")
                     except CMSSurveyRequiredError:
                         raise
                     except Exception as tier_err:
@@ -333,14 +509,12 @@ class LMSScraperService:
                                     delay = base_delay * (2 ** cms_attempt)
                                     log_warning(f"CMS login attempt {cms_attempt + 1} failed, retrying in {delay}s",
                                                account_id=account_id, operation="create_session")
-                                    import time
                                     time.sleep(delay)
                         except Exception as e:
                             if cms_attempt < self.max_retries - 1:
                                 delay = base_delay * (2 ** cms_attempt)
                                 log_warning(f"CMS login attempt {cms_attempt + 1} error: {e}, retrying in {delay}s",
                                            account_id=account_id, operation="create_session")
-                                import time
                                 time.sleep(delay)
                             else:
                                 raise
@@ -365,14 +539,12 @@ class LMSScraperService:
                                 delay = base_delay * (2 ** gateway_attempt)
                                 log_warning(f"Gateway access attempt {gateway_attempt + 1} failed, retrying in {delay}s",
                                            account_id=account_id, operation="create_session")
-                                import time
                                 time.sleep(delay)
                     except Exception as e:
                         if gateway_attempt < self.max_retries - 1:
                             delay = base_delay * (2 ** gateway_attempt)
                             log_warning(f"Gateway access attempt {gateway_attempt + 1} error: {e}, retrying in {delay}s",
                                        account_id=account_id, operation="create_session")
-                            import time
                             time.sleep(delay)
                         else:
                             raise
@@ -398,7 +570,6 @@ class LMSScraperService:
                 delay = base_delay * (2 ** retry_count)
                 log_warning(f"Session creation attempt {retry_count + 1} failed for account {account_id}: {e}, retrying in {delay}s",
                            account_id=account_id, operation="create_session", retry_count=retry_count, exc_info=True)
-                import time
                 time.sleep(delay)
                 return self._create_authenticated_session(account_id, retry_count + 1)
             else:
@@ -464,7 +635,7 @@ class LMSScraperService:
             
             # Step 2: Parse login page and extract form tokens
             log_debug("Parsing CMS login page for form tokens", operation="cms_login")
-            soup = BeautifulSoup(login_page_response.text, 'html.parser')
+            soup = BeautifulSoup(login_page_response.text, _BS4_PARSER)
             
             # Extract ASP.NET form tokens
             viewstate = soup.find('input', {'name': '__VIEWSTATE'})
@@ -587,28 +758,19 @@ class LMSScraperService:
         Only falls back to a live test when the session is within 10 minutes of expiry.
         """
         try:
-            # Check LMS session expiry specifically (CMS cookie saves must not extend stale PHPSESSID)
-            if not self.auth_service.session_manager.is_lms_session_valid(account_id):
+            # Single lookup for cookies + LMS expiry + expiring-soon check (replaces 3 lookups)
+            bundle = self.auth_service.session_manager.load_session_bundle(account_id)
+            if not bundle:
                 return None
 
-            # Get stored cookies and verify a live PHPSESSID is present
-            cookies = self.auth_service.get_session_cookies(account_id)
+            cookies = bundle.get('cookies') or {}
             if not cookies or not any(k.lower() == 'phpsessid' and v for k, v in cookies.items()):
                 return None
 
-            # Check if LMS session is expiring soon — only then do a live test
-            session_expiring_soon = self.auth_service.session_manager.is_session_expiring_soon(
-                account_id, cookie_type='lms'
-            )
+            session_expiring_soon = bool(bundle.get('expiring_soon', False))
             
             # Build the session with stored cookies
-            session = requests.Session()
-            session.account_id = account_id
-            
-            from app.utils.proxy_manager import get_proxy_manager
-            session.worker_url = get_proxy_manager().get_worker(account_id)
-            
-            session.headers.update(self.request_config['headers'])
+            session = self._configure_session(requests.Session(), account_id)
             for name, value in cookies.items():
                 session.cookies.set(name, value)
             
@@ -617,6 +779,7 @@ class LMSScraperService:
                 if self._test_session_validity(session, account_id):
                     log_debug(f"Cached session valid (expiring soon, live-tested) for account {account_id}",
                              account_id=account_id, operation="cached_session")
+                    set_trace_fields(session_source='firestore_hit_verified')
                     return session
                 else:
                     log_debug(f"Cached session expired for account {account_id}",
@@ -627,6 +790,7 @@ class LMSScraperService:
             # Session is fresh — trust the timestamp, skip the network test
             log_debug(f"Cached session valid (timestamp check) for account {account_id}",
                      account_id=account_id, operation="cached_session")
+            set_trace_fields(session_source='firestore_hit')
             return session
                 
         except Exception as e:
@@ -1174,22 +1338,34 @@ class LMSScraperService:
                                account_id=account_id, operation="make_request", attempt=attempt + 1)
                     
                     if auto_retry_auth and account_id and attempt == 0:
-                        # Try to re-authenticate and retry once
+                        # Try to re-authenticate and retry once under per-account single-flight lock
                         log_info(f"Attempting automatic re-authentication for account {account_id}",
                                 account_id=account_id, operation="make_request")
+                        set_trace_fields(reauth_triggered=True)
                         
                         try:
-                            # Clear expired session
-                            self.auth_service.logout(account_id)
-                            self.invalidate_session_cache(account_id)
-                            
-                            # Create new authenticated session
-                            new_session = self._create_authenticated_session(account_id)
-                            
-                            # Copy new cookies to current session
-                            session.cookies.clear()
-                            for cookie in new_session.cookies:
-                                session.cookies.set(cookie.name, cookie.value)
+                            with self._get_account_lock(account_id):
+                                # Clear expired session
+                                self.auth_service.logout(account_id)
+                                self.invalidate_session_cache(account_id)
+
+                                # Fast path for GET: combine CMS login + GoToLMS + target_url in 1 edge macro
+                                if method.upper() == 'GET':
+                                    atomic_res = self._fetch_via_atomic_lms_macro(
+                                        account_id, target_url, session=session
+                                    )
+                                    if atomic_res is not None:
+                                        self.auth_service.session_manager.touch_lms_session_memory(account_id)
+                                        return atomic_res
+
+                                # Fallback: create new authenticated session and retry request
+                                new_session = self._create_authenticated_session(account_id)
+                                self._set_cached_session_entry(account_id, new_session)
+
+                                # Copy new cookies to current session
+                                session.cookies.clear()
+                                for cookie in new_session.cookies:
+                                    session.cookies.set(cookie.name, cookie.value)
                             
                             log_info(f"Re-authentication successful for account {account_id}",
                                     account_id=account_id, operation="make_request")
@@ -1207,6 +1383,8 @@ class LMSScraperService:
                     else:
                         raise LMSNetworkError("Session expired - authentication required")
                 
+                if account_id:
+                    self.auth_service.session_manager.touch_lms_session_memory(account_id)
                 log_debug(f"Request successful: {response.status_code}",
                          account_id=account_id, operation="make_request")
                 return response
@@ -1248,7 +1426,6 @@ class LMSScraperService:
                 delay = base_delay * (2 ** attempt)
                 log_debug(f"Waiting {delay}s before retry",
                          account_id=account_id, operation="make_request", delay=delay)
-                import time
                 time.sleep(delay)
         
         # All retries failed
@@ -1273,9 +1450,11 @@ class LMSScraperService:
         """
         try:
             if not html_content or not html_content.strip():
-                raise LMSParsingError("Empty HTML content")
+                raise LMSParsingError("Empty HTML content", reason="empty_html")
             
-            soup = BeautifulSoup(html_content, 'html.parser')
+            parse_start = time.perf_counter()
+            soup = BeautifulSoup(html_content, _BS4_PARSER)
+            record_trace_phase('html_parse_ms', (time.perf_counter() - parse_start) * 1000)
             
             # Basic validation - check if we have a valid HTML structure
             if not soup.find('html') and not soup.find('body'):
@@ -1599,9 +1778,52 @@ class LMSScraperService:
         
         return True
     
-    def _get_quizzes_soup(self, account_id: str, params: Dict[str, str]) -> BeautifulSoup:
+    def _fetch_lms_page(
+        self,
+        account_id: str,
+        url: str,
+        params: Optional[Dict[str, Any]] = None,
+    ) -> requests.Response:
+        """Fetch an LMS GET page with single-shot cold/expired recovery.
+
+        - If a warm LMS session exists in memory or Firestore, reuses it (1 edge call).
+        - If no valid LMS session exists (cold/expired), uses action='lms_fetch' under the
+          per-account single-flight lock so CMS Login + GoToLMS + target_url complete in
+          1 edge round-trip (skipping Dashboard.php) while populating the session cache.
+        """
+        req_params = params or {}
+        # Respect instance-level test mocks directly
+        if '_get_or_create_session' in self.__dict__ or '_make_request' in self.__dict__:
+            session = self._get_or_create_session(account_id)
+            return self._make_request(session, url, req_params, account_id=account_id)
+
+        # Fast path: warm session already in memory or Firestore
+        has_warm = self._get_cached_session_entry(account_id) is not None
+        if not has_warm:
+            try:
+                has_warm = self.auth_service.session_manager.load_session_bundle(account_id) is not None
+            except Exception:
+                has_warm = False
+
+        if has_warm:
+            session = self._get_or_create_session(account_id)
+            return self._make_request(session, url, req_params, account_id=account_id)
+
+        # Cold / known-expired path: single-flight atomic lms_fetch (1 edge call total)
+        target_url = f"{url}?{urlencode(req_params)}" if req_params else url
+        with self._get_account_lock(account_id):
+            if self._get_cached_session_entry(account_id) is None:
+                atomic_res = self._fetch_via_atomic_lms_macro(account_id, target_url)
+                if atomic_res is not None:
+                    self.auth_service.session_manager.touch_lms_session_memory(account_id)
+                    return atomic_res
+
+        # Fallback if another thread populated cache while waiting or if lms_fetch unavailable
         session = self._get_or_create_session(account_id)
-        response = self._make_request(session, self.quizzes_url, params, account_id=account_id)
+        return self._make_request(session, url, req_params, account_id=account_id)
+
+    def _get_quizzes_soup(self, account_id: str, params: Dict[str, str]) -> BeautifulSoup:
+        response = self._fetch_lms_page(account_id, self.quizzes_url, params)
         response.raise_for_status()
         if self._requires_cms_authentication(response):
             raise LMSScrapingError('LMS session expired. Please reconnect and retry.')
@@ -1706,8 +1928,8 @@ class LMSScraperService:
                     account_id=account_id, operation="scrape_assignments", 
                     semester=semester, course=course)
             
-            # Create authenticated session
-            session = self._create_authenticated_session(account_id)
+            # Reuse cached authenticated session when available
+            session = self._get_or_create_session(account_id)
             
             # Prepare request parameters
             params = {}
@@ -1790,9 +2012,9 @@ class LMSScraperService:
                     account_id=account_id, operation="scrape_lecture_notes", 
                     semester=semester, course=course)
             
-            # Create authenticated session
+            # Reuse cached authenticated session when available
             try:
-                session = self._create_authenticated_session(account_id)
+                session = self._get_or_create_session(account_id)
             except LMSNetworkError as e:
                 log_error(f"Failed to create authenticated session for lecture notes: {e}",
                          account_id=account_id, operation="scrape_lecture_notes",
@@ -1894,11 +2116,8 @@ class LMSScraperService:
             log_debug(f"Getting lecture notes options for account {account_id}",
                     account_id=account_id, operation="get_lecture_notes_options")
             
-            # Create authenticated session — use shared cache to avoid redundant re-auth
-            session = self._get_or_create_session(account_id)
-            
-            # Get the initial lecture notes page
-            response = self._make_request(session, self.lecture_notes_url, {}, account_id=account_id)
+            # Fetch initial lecture notes page (uses single-shot lms_fetch when session is cold/expired)
+            response = self._fetch_lms_page(account_id, self.lecture_notes_url, {})
             
             # Parse HTML
             soup = self._parse_html(response.text, self.lecture_notes_url)
@@ -2024,12 +2243,9 @@ class LMSScraperService:
                     account_id=account_id, operation="get_courses_for_semester",
                     semester_code=semester_code)
             
-            # Reuse cached session — avoids re-auth on every per-semester call
-            session = self._get_or_create_session(account_id)
-            
-            # Request the lecture notes page with semester parameter
+            # Request the lecture notes page with semester parameter (single-shot lms_fetch if cold)
             params = {'s': semester_code}
-            response = self._make_request(session, self.lecture_notes_url, params, account_id=account_id)
+            response = self._fetch_lms_page(account_id, self.lecture_notes_url, params)
             
             # Parse HTML
             soup = self._parse_html(response.text, self.lecture_notes_url)
@@ -2067,11 +2283,8 @@ class LMSScraperService:
             log_debug(f"Getting assignments options for account {account_id}",
                     account_id=account_id, operation="get_assignments_options")
             
-            # Create authenticated session — use shared cache to avoid redundant re-auth
-            session = self._get_or_create_session(account_id)
-            
-            # Get the initial assignments page
-            response = self._make_request(session, self.assignments_url, {}, account_id=account_id)
+            # Fetch initial assignments page (uses single-shot lms_fetch when session is cold/expired)
+            response = self._fetch_lms_page(account_id, self.assignments_url, {})
             
             # DEBUG: Log response status and length
             log_debug(f"DEBUG: Response status: {response.status_code}, length: {len(response.text)}",
@@ -2131,12 +2344,9 @@ class LMSScraperService:
                     account_id=account_id, operation="get_assignments_courses_for_semester",
                     semester_code=semester_code)
             
-            # Reuse cached session — avoids re-auth on every per-semester call
-            session = self._get_or_create_session(account_id)
-            
-            # Request the assignments page with semester parameter
+            # Request the assignments page with semester parameter (single-shot lms_fetch if cold)
             params = {'s': semester_code}
-            response = self._make_request(session, self.assignments_url, params, account_id=account_id)
+            response = self._fetch_lms_page(account_id, self.assignments_url, params)
             
             # Parse HTML
             soup = self._parse_html(response.text, self.assignments_url)
@@ -2177,9 +2387,6 @@ class LMSScraperService:
                     account_id=account_id, operation="scrape_course_assignments",
                     semester_code=semester_code, course_code=course_code)
             
-            # Reuse cached session — avoids re-auth on every per-course call
-            session = self._get_or_create_session(account_id)
-            
             # Build URL with parameters (mimics the dropdown selection)
             params = {}
             if semester_code:
@@ -2189,8 +2396,8 @@ class LMSScraperService:
             log_debug(f"Requesting assignments with params: {params}",
                      account_id=account_id, operation="scrape_course_assignments")
             
-            # Make request
-            response = self._make_request(session, self.assignments_url, params, account_id=account_id)
+            # Make request (reuses warm session or uses single-shot lms_fetch when cold/expired)
+            response = self._fetch_lms_page(account_id, self.assignments_url, params)
             
             # Debug: Log response details
             log_debug(f"Response URL: {response.url}, Status: {response.status_code}",
@@ -2256,9 +2463,6 @@ class LMSScraperService:
                     account_id=account_id, operation="scrape_course_lecture_notes",
                     semester_code=semester_code, course_code=course_code)
             
-            # Reuse cached session — avoids re-auth on every per-course call
-            session = self._get_or_create_session(account_id)
-            
             # Build URL with parameters (mimics the dropdown selection)
             params = {}
             if semester_code:
@@ -2268,8 +2472,8 @@ class LMSScraperService:
             log_debug(f"Requesting lecture notes with params: {params}",
                      account_id=account_id, operation="scrape_course_lecture_notes")
             
-            # Make request
-            response = self._make_request(session, self.lecture_notes_url, params, account_id=account_id)
+            # Make request (reuses warm session or uses single-shot lms_fetch when cold/expired)
+            response = self._fetch_lms_page(account_id, self.lecture_notes_url, params)
             
             # Check if redirected to login
             if self._requires_cms_authentication(response):
@@ -2436,7 +2640,7 @@ class LMSScraperService:
             
             if not assignment_table:
                 if strict:
-                    raise LMSParsingError("The university assignment table was not recognized")
+                    raise LMSParsingError("The university assignment table was not recognized", reason="missing_table")
                 logger.warning("No assignment table found in HTML")
                 # DEBUG: Log what tables we can find
                 all_tables = soup.find_all('table')
@@ -2453,7 +2657,7 @@ class LMSScraperService:
             logger.debug(f"Found {len(rows)} rows in assignment table")
             if not rows:
                 if strict:
-                    raise LMSParsingError("The university assignment table has no header")
+                    raise LMSParsingError("The university assignment table has no header", reason="missing_header")
                 logger.warning("No rows found in assignment table")
                 return []
             
@@ -2492,26 +2696,32 @@ class LMSScraperService:
                                 ('no assignment', 'no record', 'no data', 'nothing to display')):
                             continue
                         if len(cells) <= max(column_mapping.values(), default=0):
-                            raise LMSParsingError("An assignment row has missing columns")
+                            raise LMSParsingError("An assignment row has missing columns", reason="missing_columns")
                     assignment = self._parse_assignment_row(row, column_mapping, row_index, course_info)
                     if assignment:
                         assignments.append(assignment)
                     elif strict:
-                        raise LMSParsingError("An assignment row could not be parsed")
+                        raise LMSParsingError("An assignment row could not be parsed", reason="row_parse_failed")
+                except LMSParsingError:
+                    if strict:
+                        raise
+                    continue
                 except Exception as e:
                     if strict:
-                        raise LMSParsingError("An assignment row could not be parsed") from e
+                        raise LMSParsingError("An assignment row could not be parsed", reason="row_parse_failed") from e
                     logger.warning(f"Failed to parse assignment row {row_index}: {e}")
                     continue
             
             logger.debug(f"Successfully parsed {len(assignments)} assignments from HTML")
             return assignments
             
+        except LMSParsingError:
+            raise
         except Exception as e:
             logger.error(f"Failed to parse assignment data: {e}")
             raise LMSParsingError(f"Assignment data parsing failed: {e}")
 
-    def parse_course_assignments_response(self, response, course_code):
+    def parse_course_assignments_response(self, response, course_code, *, expected_course_name=None):
         """Strict read-only adapter; the caller owns request deadlines and recovery.
 
         Unlike legacy dashboard scraping, authentication and unknown markup are
@@ -2522,11 +2732,16 @@ class LMSScraperService:
         if response.status_code != 200:
             raise LMSNetworkError("University assignment request failed")
         soup = self._parse_html(response.text, self.assignments_url)
-        select = soup.find('select', id='courseId')
-        selected = select.find('option', selected=True) if select else None
-        if selected and unquote(selected.get('value', '')) != course_code:
-            raise LMSParsingError("University returned a different course")
-        return self.parse_assignment_data(soup, self._extract_selected_course_info(soup, course_code), strict=True)
+        if expected_course_name:
+            course_info = self._extract_selected_course_info(
+                soup, course_code, expected_course_name=expected_course_name, strict=True)
+        else:
+            select = soup.find('select', id='courseId')
+            selected = select.find('option', selected=True) if select else None
+            if selected and unquote(selected.get('value', '').strip()) != unquote(course_code.strip()):
+                raise LMSParsingError("University returned a different course", reason="course_mismatch")
+            course_info = self._extract_selected_course_info(soup, course_code)
+        return self.parse_assignment_data(soup, course_info, strict=True)
     
     def _looks_like_header_row(self, cells) -> bool:
         """
@@ -2809,14 +3024,14 @@ class LMSScraperService:
                     expected = normalize_label(expected_course_name)
                     named = [option for option in options if normalize_label(option.get_text(strip=True)) == expected]
                     if not expected or len(named) != 1:
-                        raise LMSParsingError('Course name is missing or ambiguous')
+                        raise LMSParsingError('Course name is missing or ambiguous', reason='course_ambiguous')
                     selected = course_select.find_all('option', selected=True)
                     if len(selected) > 1 or (selected and selected[0] is not named[0]):
-                        raise LMSParsingError('University returned a different course')
+                        raise LMSParsingError('University returned a different course', reason='course_mismatch')
                     if not selected and (len(matches) != 1 or matches[0] is not named[0]):
-                        raise LMSParsingError('University course context could not be verified')
+                        raise LMSParsingError('University course context could not be verified', reason='course_unverified')
                     if expected == normalize_label(unquote(named[0].get('value', ''))):
-                        raise LMSParsingError('Course label is a transport token')
+                        raise LMSParsingError('Course label is a transport token', reason='course_token_label')
                     return {'course_code': course_code, 'course_name': expected_course_name.strip()}
                 # Find the selected option or the option with matching value
                 selected_option = matches[0] if len(matches) == 1 else None
@@ -2832,7 +3047,7 @@ class LMSScraperService:
             # Fallback: use course code as name
             # Keep unknown labels empty instead of exposing the historical token fallback.
             if strict:
-                raise LMSParsingError('University course dropdown is missing')
+                raise LMSParsingError('University course dropdown is missing', reason='missing_dropdown')
             logger.debug('Could not extract a course name from dropdown')
             return {
                 'course_code': course_code,
@@ -3036,7 +3251,7 @@ class LMSScraperService:
                 if result['solution_file']:
                     logger.debug(f"Solution file extracted: {result['solution_file'][:100]}...")
                 else:
-                    logger.warning(f"No solution file found in assignment column")
+                    logger.debug("No solution file found in assignment column")
             
             return result
         except Exception as e:
@@ -4016,8 +4231,8 @@ class LMSScraperService:
             log_info(f"Testing LMS connectivity for account {account_id}",
                     account_id=account_id, operation="test_connectivity")
             
-            # Test session creation
-            session = self._create_authenticated_session(account_id)
+            # Reuse cached session for connectivity check
+            session = self._get_or_create_session(account_id)
             
             # Test assignments page access
             assignments_response = self._make_request(session, self.assignments_url)

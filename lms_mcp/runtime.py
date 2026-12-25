@@ -48,7 +48,11 @@ def build_runtime(settings, login_allowlist=None):
 
     def initial(account_id):
         from app.services.lms_session_manager import LMSSessionManager
-        return LMSSessionManager().load_session_cookies(account_id, cookie_type='all')
+        manager = LMSSessionManager()
+        if not manager.is_lms_session_valid(account_id):
+            return None
+        cookies = manager.load_session_cookies(account_id, cookie_type='lms') or {}
+        return cookies if any(k.lower() == 'phpsessid' and v for k, v in cookies.items()) else None
 
     coordinator = SessionCoordinator(store, settings.key, university.recover, initial=initial)
 
@@ -56,10 +60,9 @@ def build_runtime(settings, login_allowlist=None):
         return (data_manager.get_unified_dashboard(account_id) or {}).get('assignments_snapshot', {})
 
     assignments = AssignmentConnector(settings, store, coordinator, university, metadata, prepare_assignment_content)
-    def owns_fresh(user_id, account_id):
-        # User.get() may return the existing five-minute application cache.
-        # Authorization must use a fresh server-side ownership record instead.
-        user = store.get('users/' + user_id) or {}
+
+    def owns_user_doc(user, account_id):
+        user = user or {}
         single = user.get('cms_account') or {}
         account = single if (user.get('account_id') == account_id and single.get('account_id') == account_id) else (
             (user.get('cms_accounts') or {}).get(account_id) or {}
@@ -68,6 +71,12 @@ def build_runtime(settings, login_allowlist=None):
         return all(enrollment and (login_allowlist is None or enrollment in login_allowlist)
                    and get_blacklist_service().is_allowed(enrollment) for enrollment in enrollments)
 
+    def owns_fresh(user_id, account_id):
+        # User.get() may return the existing five-minute application cache.
+        # Authorization must use a fresh server-side ownership record instead.
+        return owns_user_doc(store.get('users/' + user_id), account_id)
+
     return ConnectorRuntime(settings, store,
-                            AssignmentOAuthProvider(settings, store, owns_fresh, enqueue_mcp_authorization),
+                            AssignmentOAuthProvider(settings, store, owns_fresh, enqueue_mcp_authorization,
+                                                    owns_user_doc=owns_user_doc),
                             assignments)

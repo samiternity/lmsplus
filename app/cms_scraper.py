@@ -2,6 +2,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 import requests
+from requests.adapters import HTTPAdapter
 from bs4 import BeautifulSoup
 import json
 import pickle
@@ -13,10 +14,32 @@ from urllib.parse import urljoin
 import time
 
 from app.utils.proxy_transport import proxy_request
+from app.utils.lms_logger import (
+    record_trace_phase,
+    record_trace_count,
+    record_trace_edge,
+    parse_edge_timing_headers,
+)
+
+try:
+    import lxml  # noqa: F401
+    _BS4_PARSER = 'lxml'
+except ImportError:
+    _BS4_PARSER = 'html.parser'
+
+
+def _make_soup(html: str) -> BeautifulSoup:
+    start_t = time.perf_counter()
+    soup = BeautifulSoup(html, _BS4_PARSER)
+    record_trace_phase('html_parse_ms', (time.perf_counter() - start_t) * 1000)
+    return soup
 
 class BahriaCMSScraper:
     def __init__(self):
         self.session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+        self.session.mount('https://', adapter)
+        self.session.mount('http://', adapter)
         self.session.headers.update({
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
             'X-Forwarded-For': '10.0.0.1',
@@ -98,9 +121,14 @@ class BahriaCMSScraper:
             try:
                 response = proxy_request(partial(self.session.request, method), proxy_url, **kwargs)
                 latency_ms = (time.perf_counter() - start_time) * 1000
+                record_trace_phase('worker_ms', latency_ms)
+                record_trace_count('http_calls', 1)
+                edge_colo, edge_timing = parse_edge_timing_headers(getattr(response, 'headers', None))
+                if edge_timing or edge_colo:
+                    record_trace_edge(colo=edge_colo, timing=edge_timing, duration_ms=latency_ms)
                 
                 # Emit Cloud Run Telemetry
-                log_proxy_telemetry(worker_url, url, latency_ms, response.status_code)
+                log_proxy_telemetry(worker_url, url, latency_ms, response.status_code, edge_colo=edge_colo)
                 
                 # Check for WAF blocks and transient errors
                 if response.status_code in [403, 500, 502, 503, 504, 1102]:
@@ -221,7 +249,7 @@ class BahriaCMSScraper:
 
             response.raise_for_status()
             
-            soup = BeautifulSoup(resp_text, 'html.parser')
+            soup = _make_soup(resp_text)
             
             # Extract required hidden fields
             viewstate = soup.find('input', {'id': '__VIEWSTATE'})
@@ -402,7 +430,7 @@ class BahriaCMSScraper:
             response = self._request('GET', self.timetable_url)
             response.raise_for_status()
             
-            soup = BeautifulSoup(response.text, 'html.parser')
+            soup = _make_soup(response.text)
             
             # Parse timetable data
             timetable_data = self.parse_timetable(soup)
@@ -426,7 +454,7 @@ class BahriaCMSScraper:
             response = self._request('GET', self.attendance_url)
             response.raise_for_status()
             
-            soup = BeautifulSoup(response.text, 'html.parser')
+            soup = _make_soup(response.text)
             
             # Parse attendance data
             attendance_data = self.parse_attendance(soup)
@@ -454,7 +482,7 @@ class BahriaCMSScraper:
             def _fetch_and_parse():
                 response = self._request('GET', full_url)
                 response.raise_for_status()
-                soup = BeautifulSoup(response.text, 'html.parser')
+                soup = _make_soup(response.text)
                 title = soup.find('title')
                 logger.debug(f"Summary page title: {title.get_text(strip=True) if title else 'N/A'}")
                 body_text = soup.get_text(strip=True)
@@ -1144,7 +1172,7 @@ class BahriaCMSScraper:
             response = self._request('GET', self.community_service_url)
             response.raise_for_status()
             
-            soup = BeautifulSoup(response.text, 'html.parser')
+            soup = _make_soup(response.text)
             
             # Parse community service data
             community_service_data = self.parse_community_service(soup)
@@ -1168,7 +1196,7 @@ class BahriaCMSScraper:
             response = self._request('GET', self.gpa_url)
             response.raise_for_status()
             
-            soup = BeautifulSoup(response.text, 'html.parser')
+            soup = _make_soup(response.text)
             
             # Parse GPA data
             gpa_data = self.parse_gpa_data(soup)
@@ -1514,7 +1542,7 @@ class BahriaCMSScraper:
                 logger.debug("Session expired. Please login again.")
                 return None
             
-            soup = BeautifulSoup(response.text, 'html.parser')
+            soup = _make_soup(response.text)
             profile_data = self.parse_profile(soup)
             
             if profile_data:
@@ -1544,7 +1572,7 @@ class BahriaCMSScraper:
         """Extract clean text from a profile value cell (<dd> or <td>) without mutating soup."""
         if not element:
             return ''
-        frag = BeautifulSoup(str(element), 'html.parser')
+        frag = _make_soup(str(element))
         for unwanted in frag.select('.sp-action, .text-muted, button, script, style'):
             unwanted.decompose()
         for link in frag.find_all('a'):
@@ -1797,7 +1825,7 @@ class BahriaCMSScraper:
                 logger.debug("[SURVEY] Redirected to login page when accessing surveys — session expired")
                 return surveys
             
-            soup = BeautifulSoup(response.text, 'html.parser')
+            soup = _make_soup(response.text)
             
             # Find survey links — on the QA page these say 'Evaluate' and
             # point to SurveyStudentCourseWise.aspx (not 'Details' as originally assumed)
@@ -1863,7 +1891,7 @@ class BahriaCMSScraper:
             if 'Login.aspx' in response.url or 'tbEnrollment' in response.text:
                 return False, 'session_dead'
 
-            soup = BeautifulSoup(response.text, 'html.parser')
+            soup = _make_soup(response.text)
 
             viewstate = soup.find('input', {'id': '__VIEWSTATE'})
             if not viewstate:

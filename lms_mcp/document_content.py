@@ -107,8 +107,9 @@ def pdf_content(data, *, zip_bundle=False):
                                 block = {"type": "image", "mime_type": "image/webp",
                                          "data": base64.b64encode(output.getvalue()).decode()}
                             else:
-                                image.save(output, format="PNG")
-                                block = _image_block(output.getvalue())
+                                image.save(output, format="PNG", compress_level=1)
+                                block = {"type": "image", "mime_type": "image/png",
+                                         "data": base64.b64encode(output.getvalue()).decode()}
                         finally:
                             image.close()
                     finally:
