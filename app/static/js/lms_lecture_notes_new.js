@@ -763,7 +763,7 @@ document.addEventListener('DOMContentLoaded', function() {
         const downloadRecovery = document.getElementById('lectureDownloadRecovery');
         if (downloadRecovery) downloadRecovery.hidden = true;
         if (downloadAllBtn) downloadAllBtn.disabled = false;
-        clearLectureSelection();
+        if (typeof clearLectureSelection === 'function') clearLectureSelection();
         updateRefreshVisibility();
         lectureNotesContainer.style.display = 'none';
         if (downloadAllBtn) downloadAllBtn.style.display = 'none';
