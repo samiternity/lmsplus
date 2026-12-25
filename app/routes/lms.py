@@ -3105,7 +3105,7 @@ def _generate_cloudrun_memory_zip(*args, **kwargs):
     return jsonify(success=False, error='Server ZIP generation is disabled. Use lecture download parts.'), 410
 
 
-@lms_bp.route('/api/lecture-notes/download-zip')
+@lms_bp.route('/api/lecture-notes/download-zip', methods=['GET', 'POST'])
 @login_required
 @require_lms_authentication
 @limiter.limit("30 per day")
@@ -3113,6 +3113,13 @@ def download_lecture_notes_zip():
     """Return Cloudflare-only part instructions; never fetch lecture file bytes."""
     if request.args.get('stream') == '1':
         return _generate_cloudrun_memory_zip()
+    body = None
+    if request.method == 'POST':
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify(success=False, error='Expected a JSON object.'), 400
+        if str(body.get('stream', '')) == '1':
+            return _generate_cloudrun_memory_zip()
     if os.environ.get('ZIP_NATIVE_DOWNLOADS', 'false').lower() != 'true':
         return jsonify(success=False, error='Bulk downloads are temporarily unavailable. Download lectures individually.'), 503
     account_id = None
@@ -3121,10 +3128,31 @@ def download_lecture_notes_zip():
         if not account_id:
             return jsonify({'success': False, 'error': 'No active account found'}), 401
 
-        semester = request.args.get('semester')
-        course = request.args.get('course')
+        is_selected = False
+        selected_urls = None
+        if body is not None:
+            semester = body.get('semester')
+            course = body.get('course')
+            friendly_course_name = body.get('course_name') or course
+            expected_manifest = body.get('manifest')
+            raw_limit = body.get('part_size', 20)
+            raw_start = body.get('start', 0)
+            raw_end = body.get('end')
+            selected_urls = body.get('selected_urls')
+            if (not isinstance(selected_urls, list) or not 1 <= len(selected_urls) <= 500
+                    or any(not isinstance(u, str) or not u.strip() or len(u) > 2048 for u in selected_urls)):
+                return jsonify({'success': False, 'error': 'Select one or more lectures to download.'}), 400
+            is_selected = True
+        else:
+            semester = request.args.get('semester')
+            course = request.args.get('course')
+            friendly_course_name = request.args.get('course_name') or course
+            expected_manifest = request.args.get('manifest')
+            raw_limit = request.args.get('part_size', '20')
+            raw_start = request.args.get('start', '0')
+            raw_end = request.args.get('end')
 
-        if not course:
+        if not course or not isinstance(course, str):
             return jsonify({'success': False, 'error': 'Course parameter is required'}), 400
 
         # Fetch lecture notes data — use get_lecture_notes_for_course with the same
@@ -3138,8 +3166,16 @@ def download_lecture_notes_zip():
             logger.error(f"Failed to fetch lecture notes for zip: {e}")
             return jsonify({'success': False, 'error': 'Failed to fetch lecture notes'}), 500
 
-        # Collect all file URLs with their real filenames and file types from lecture_files_info
+        from app.utils.lecture_downloads import (
+            filter_lecture_manifest,
+            lecture_manifest,
+            lecture_parts,
+            normalize_lecture_url,
+        )
+        from app.utils.download_token import generate_download_token
+        import time
 
+        # Collect all file URLs with their real filenames and file types from lecture_files_info
         file_urls = []
         for note in lecture_notes:
             files = note.lecture_files if hasattr(note, 'lecture_files') else (note.get('lecture_files') if isinstance(note, dict) else [])
@@ -3147,13 +3183,7 @@ def download_lecture_notes_zip():
             if files:
                 for i, url in enumerate(files):
                     if url:
-                        # Fix double-slash collapsing (same as /download/ route)
-                        if url.startswith('https:/') and not url.startswith('https://'):
-                            url = url.replace('https:/', 'https://', 1)
-                        elif url.startswith('http:/') and not url.startswith('http://'):
-                            url = url.replace('http:/', 'http://', 1)
-                        if '/Download.php' in url and '/Student/' not in url and 'lms.bahria.edu.pk' in url:
-                            url = url.replace('/Download.php', '/Student/Download.php')
+                        url = normalize_lecture_url(url)
                         if url.startswith(('http://', 'https://')):
                             # Get real filename and type from info if available
                             real_name = None
@@ -3170,21 +3200,23 @@ def download_lecture_notes_zip():
         if not file_urls:
             return jsonify({'success': False, 'error': 'No downloadable lecture files found for this course'}), 404
 
-        from app.utils.lecture_downloads import lecture_manifest, lecture_parts
-        from app.utils.download_token import generate_download_token
-        import time
-
         files, manifest = lecture_manifest(file_urls)
-        expected_manifest = request.args.get('manifest')
+        if is_selected:
+            files, manifest = filter_lecture_manifest(files, selected_urls)
+            if not files:
+                return jsonify({'success': False, 'error': 'Selected lecture files are no longer available. Refresh lecture notes and retry.'}), 404
+
         if expected_manifest and expected_manifest != manifest:
             return jsonify(success=False, code='manifest_changed',
                            error='Lecture list changed. Review the updated download parts.'), 409
         try:
-            limit = int(request.args.get('part_size', '20'))
-            start = int(request.args.get('start', '0'))
-            end = int(request.args.get('end', str(len(files))))
+            if any(isinstance(v, bool) for v in (raw_limit, raw_start, raw_end)):
+                raise ValueError('Boolean parameter not allowed.')
+            limit = int(raw_limit) if raw_limit is not None else 20
+            start = int(raw_start) if raw_start is not None else 0
+            end = int(raw_end) if raw_end is not None else len(files)
             selections = lecture_parts(files, limit, start, end)
-        except ValueError:
+        except (TypeError, ValueError):
             return jsonify(success=False, error='Invalid lecture selection.'), 400
 
         worker = file_worker_origin()
@@ -3199,30 +3231,47 @@ def download_lecture_notes_zip():
             get_sess = getattr(scraper, '_get_or_create_session', scraper._create_authenticated_session)
             lms_session = get_sess(account_id)
         cookies = lms_session.cookies.get_dict()
-        friendly_course_name = request.args.get('course_name') or course
-        safe_course = re.sub(r'[^\w\- ]', '', friendly_course_name).strip().replace(' ', '_') or 'Course'
+        safe_course = re.sub(r'[^\w\- ]', '', str(friendly_course_name)).strip().replace(' ', '_') or 'Course'
         expires_at = int(time.time()) + 900
         parts = []
-        for number, selection in enumerate(selections, 1):
-            first, last = selection[0]['index'], selection[-1]['index'] + 1
-            subset = start != 0 or end != len(files)
-            suffix = f'_Files_{first + 1:02d}-{last:02d}' if subset else (
-                f'_Part_{number:02d}_of_{len(selections):02d}' if len(selections) > 1 else '')
-            filename = f'{safe_course}_Lectures{suffix}.zip'
-            payload = [{'url': file['url'], 'name': file['name']} for file in selection]
+        if is_selected and len(files) == 1 and len(selections) == 1 and len(selections[0]) == 1:
+            # Single selected file: stream raw file directly via /download without ZIP wrapping.
+            single_file = selections[0][0]
+            payload = [{'url': single_file['url'], 'name': single_file['name']}]
+            token = generate_download_token(payload, cookies)
             parts.append(dict(
-                start=first, end=last, count=len(selection),
-                weeks=list(dict.fromkeys(file['week'] for file in selection if file['week'] is not None)),
-                filename=filename, method='POST', download_url=worker + '/zip',
-                form_fields={'token': generate_download_token(payload, cookies), 'filename': filename},
+                start=0, end=1, count=1,
+                weeks=[single_file['week']] if single_file['week'] is not None else [],
+                filename=single_file['name'], method='POST', download_url=worker + '/download',
+                form_fields={'token': token, 'filename': single_file['name']},
                 expires_at=expires_at,
-                files=[dict(name=file['name'], index=file['index'], week=file['week'],
+                files=[dict(name=single_file['name'], index=single_file['index'], week=single_file['week'],
                             method='POST', download_url=worker + '/download', expires_at=expires_at,
-                            form_fields={'token': generate_download_token([payload[i]], cookies),
-                                         'filename': file['name']}) for i, file in enumerate(selection)]
+                            form_fields={'token': token, 'filename': single_file['name']})]
             ))
+        else:
+            prefix_name = f'{safe_course}_Selected_Lectures' if is_selected else f'{safe_course}_Lectures'
+            for number, selection in enumerate(selections, 1):
+                first, last = selection[0]['index'], selection[-1]['index'] + 1
+                subset = start != 0 or end != len(files)
+                suffix = f'_Files_{first + 1:02d}-{last:02d}' if subset else (
+                    f'_Part_{number:02d}_of_{len(selections):02d}' if len(selections) > 1 else '')
+                filename = f'{prefix_name}{suffix}.zip'
+                payload = [{'url': file['url'], 'name': file['name']} for file in selection]
+                parts.append(dict(
+                    start=first, end=last, count=len(selection),
+                    weeks=list(dict.fromkeys(file['week'] for file in selection if file['week'] is not None)),
+                    filename=filename, method='POST', download_url=worker + '/zip',
+                    form_fields={'token': generate_download_token(payload, cookies), 'filename': filename},
+                    expires_at=expires_at,
+                    files=[dict(name=file['name'], index=file['index'], week=file['week'],
+                                method='POST', download_url=worker + '/download', expires_at=expires_at,
+                                form_fields={'token': generate_download_token([payload[i]], cookies),
+                                             'filename': file['name']}) for i, file in enumerate(selection)]
+                ))
         response = jsonify(success=True, manifest=manifest, total_files=len(files),
-                           course_name=friendly_course_name, part_size=limit, parts=parts)
+                           course_name=friendly_course_name, part_size=limit,
+                           selected_only=is_selected, parts=parts)
         response.headers['Cache-Control'] = 'private, no-store'
         return response
 

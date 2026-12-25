@@ -8,6 +8,35 @@ TYPE_EXTENSIONS = {'PDF': '.pdf', 'PPT': '.ppt', 'PPTX': '.pptx', 'DOC': '.doc',
                    'DOCX': '.docx', 'XLS': '.xls', 'XLSX': '.xlsx', 'ZIP': '.zip'}
 
 
+def normalize_lecture_url(url):
+    """Repair collapsed schemes and normalize Bahria LMS Download.php paths."""
+    if not isinstance(url, str):
+        return ''
+    url = url.strip()
+    if url.startswith('https:/') and not url.startswith('https://'):
+        url = url.replace('https:/', 'https://', 1)
+    elif url.startswith('http:/') and not url.startswith('http://'):
+        url = url.replace('http:/', 'http://', 1)
+    if '/Download.php' in url and '/Student/' not in url and 'lms.bahria.edu.pk' in url:
+        url = url.replace('/Download.php', '/Student/Download.php')
+    return url
+
+
+def filter_lecture_manifest(files, selected_urls):
+    """Strictly intersect authoritative manifest entries with requested URLs."""
+    wanted = {normalize_lecture_url(url) for url in selected_urls if isinstance(url, str) and url.strip()}
+    if not wanted:
+        raise ValueError('No lectures selected.')
+    filtered = []
+    for file in files:
+        if file['url'] in wanted:
+            entry = dict(file)
+            entry['index'] = len(filtered)
+            filtered.append(entry)
+    digest = hashlib.sha256(json.dumps(filtered, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    return filtered, digest
+
+
 def lecture_manifest(file_urls):
     records = []
     for index, (note, url, real_name, file_type) in enumerate(file_urls):

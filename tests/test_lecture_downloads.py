@@ -52,6 +52,26 @@ class ManifestTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 manifest_module.lecture_parts(files, *values)
 
+    def test_filter_lecture_manifest_preserves_canonical_names_and_rejects_unlisted(self):
+        rows = file_rows(6, 2)
+        files, full_digest = manifest_module.lecture_manifest(rows)
+        # Select week 2 first file (index 2) and week 3 second file (index 5), plus an attacker URL.
+        selected_urls = [
+            'https:/lms.bahria.edu.pk/file2',  # collapsed scheme normalized cleanly
+            'https://lms.bahria.edu.pk/file5',
+            'https://evil.example.test/steal.pdf',
+            'https://lms.bahria.edu.pk/unlisted_course_file',
+        ]
+        filtered, digest = manifest_module.filter_lecture_manifest(files, selected_urls)
+        self.assertEqual([item['url'] for item in filtered],
+                         ['https://lms.bahria.edu.pk/file2', 'https://lms.bahria.edu.pk/file5'])
+        self.assertEqual([item['name'] for item in filtered], [files[2]['name'], files[5]['name']])
+        self.assertEqual([item['index'] for item in filtered], [0, 1])
+        self.assertNotEqual(digest, full_digest)
+        self.assertEqual(digest, manifest_module.filter_lecture_manifest(files, selected_urls)[1])
+        with self.assertRaises(ValueError):
+            manifest_module.filter_lecture_manifest(files, [])
+
 
 class EndpointTests(unittest.TestCase):
     def setUp(self):
@@ -86,6 +106,13 @@ class EndpointTests(unittest.TestCase):
 
     def call(self, query='', enabled=True):
         with patch.dict(os.environ, {'ZIP_NATIVE_DOWNLOADS':str(enabled).lower()}), self.app.test_request_context('/?course=CS101&'+query):
+            result = self.endpoint()
+            response = self.app.make_response(result)
+            return response.status_code, response.get_json()
+
+    def post(self, payload, enabled=True, query=''):
+        path = '/?' + query if query else '/'
+        with patch.dict(os.environ, {'ZIP_NATIVE_DOWNLOADS':str(enabled).lower()}), self.app.test_request_context(path, method='POST', json=payload):
             result = self.endpoint()
             response = self.app.make_response(result)
             return response.status_code, response.get_json()
@@ -137,6 +164,73 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(self.call('start=-1')[0],400)
         self.notes.clear()
         self.assertEqual(self.call()[0],404)
+
+    def test_selected_single_file_streams_raw_via_download_endpoint(self):
+        code, data = self.post({
+            'course': 'CS101',
+            'semester': 'Fall',
+            'selected_urls': ['https://lms.bahria.edu.pk/4'],
+        })
+        self.assertEqual(code, 200)
+        self.assertTrue(data['selected_only'])
+        self.assertEqual(data['total_files'], 1)
+        self.assertEqual(len(data['parts']), 1)
+        part = data['parts'][0]
+        self.assertEqual(part['method'], 'POST')
+        self.assertTrue(part['download_url'].endswith('/download'))
+        self.assertEqual(part['filename'], 'Week05_lecture.pdf')
+        self.assertEqual(part['form_fields']['filename'], 'Week05_lecture.pdf')
+        self.assertEqual(self.tokens, [[{'url': 'https://lms.bahria.edu.pk/4', 'name': 'Week05_lecture.pdf'}]])
+
+    def test_selected_multiple_files_stream_zip_and_split_over_20(self):
+        # 4 selected files -> single Selected_Lectures.zip
+        selected_4 = [f'https://lms.bahria.edu.pk/{i}' for i in (1, 3, 7, 10)]
+        code, data = self.post({'course': 'CS101', 'selected_urls': selected_4})
+        self.assertEqual(code, 200)
+        self.assertTrue(data['selected_only'])
+        self.assertEqual(data['total_files'], 4)
+        self.assertEqual(len(data['parts']), 1)
+        self.assertTrue(data['parts'][0]['download_url'].endswith('/zip'))
+        self.assertEqual(data['parts'][0]['filename'], 'CS101_Selected_Lectures.zip')
+        self.assertEqual(len(data['parts'][0]['files']), 4)
+
+        # 25 selected files -> 2 parts [20, 5]
+        selected_25 = [f'https://lms.bahria.edu.pk/{i}' for i in range(25)]
+        code, multi = self.post({'course': 'CS101', 'selected_urls': selected_25})
+        self.assertEqual(code, 200)
+        self.assertEqual([p['count'] for p in multi['parts']], [20, 5])
+        self.assertEqual(multi['parts'][0]['filename'], 'CS101_Selected_Lectures_Part_01_of_02.zip')
+        self.assertEqual(multi['parts'][1]['filename'], 'CS101_Selected_Lectures_Part_02_of_02.zip')
+
+        # Smaller-parts split on selected subset preserves manifest check
+        code, split = self.post({
+            'course': 'CS101',
+            'selected_urls': selected_25,
+            'manifest': multi['manifest'],
+            'start': 20,
+            'end': 25,
+            'part_size': 3,
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual([p['count'] for p in split['parts']], [3, 2])
+        self.assertEqual(split['parts'][0]['filename'], 'CS101_Selected_Lectures_Files_21-23.zip')
+
+        # Manifest mismatch returns 409
+        self.notes[0]['lecture_files'][0] += 'changed'
+        code, conflict = self.post({
+            'course': 'CS101',
+            'selected_urls': selected_25,
+            'manifest': multi['manifest'],
+        })
+        self.assertEqual(code, 409)
+        self.assertEqual(conflict['code'], 'manifest_changed')
+
+    def test_selected_validation_security_and_cost_guards(self):
+        self.assertEqual(self.post({'course': 'CS101', 'selected_urls': []})[0], 400)
+        self.assertEqual(self.post({'course': 'CS101', 'selected_urls': ['https://evil.test/a.pdf']})[0], 404)
+        self.assertEqual(self.post({'course': 'CS101', 'selected_urls': ['https://lms.bahria.edu.pk/0']}, enabled=False)[0], 503)
+        self.assertEqual(self.post({'course': 'CS101', 'selected_urls': ['https://lms.bahria.edu.pk/0'], 'stream': '1'})[0], 410)
+        self.assertEqual(self.tokens, [])
 
 
 if __name__ == '__main__':

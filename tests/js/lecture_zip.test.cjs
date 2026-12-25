@@ -193,7 +193,19 @@ test('native individual downloads stream files above the ZIP memory cap', async 
   assert.equal(response.status,200);
   assert.equal(response.headers.get('Set-Cookie'),null);
   assert.match(response.headers.get('Content-Disposition'),/attachment/);
+  assert(response.headers.get('X-Edge-Timing'));
   assert.equal((await response.arrayBuffer()).byteLength,bytes.length);
+});
+test('ZIP responses expose X-Zip-File-Count and X-Edge-Timing headers without altering archive bytes', async () => {
+  const files = [{url, name:'Week01_a.pdf'}, {url:url+'2', name:'Week02_b.pdf'}];
+  const context = runtime(async (_, options) => new Response(options.method === 'HEAD' ? null : 'abc', {headers:{'Content-Length':'3', 'Content-Type':'application/pdf'}}));
+  const response = await download(context, files);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('X-Zip-File-Count'), '2');
+  const timing = JSON.parse(response.headers.get('X-Edge-Timing'));
+  assert.equal(timing.file_count, 2);
+  assert.equal(typeof timing.prepare_ms, 'number');
+  assertZip(Buffer.from(await response.arrayBuffer()), [['Week01_a.pdf', Buffer.from('abc')], ['Week02_b.pdf', Buffer.from('abc')]]);
 });
 test('POST body cap applies without a Content-Length header', async () => {
   const context=runtime(()=>{throw new Error('Must not contact LMS');});
