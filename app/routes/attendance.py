@@ -695,6 +695,17 @@ def _parse_snapshot_age_seconds(last_updated_str) -> float:
         return float('inf')
 
 
+def _snapshot_age_seconds(prev_snapshot: dict, unified: dict) -> float:
+    """Return age in seconds of the freshest attendance snapshot timestamp."""
+    candidates = [
+        (prev_snapshot or {}).get('last_updated'),
+        (prev_snapshot or {}).get('scraped_at'),
+        (unified or {}).get('last_updated'),
+    ]
+    ages = [_parse_snapshot_age_seconds(ts) for ts in candidates if ts]
+    return min(ages) if ages else float('inf')
+
+
 def _attendance_fingerprint(attendance_data: dict) -> dict:
     courses = (attendance_data or {}).get('courses') or []
     return {
@@ -738,8 +749,7 @@ def background_refresh_attendance():
 
         unified = data_manager.get_unified_dashboard(account_id) or {}
         prev_snapshot = unified.get('attendance_snapshot') or {}
-        last_updated = prev_snapshot.get('last_updated') or unified.get('last_updated')
-        age_seconds = _parse_snapshot_age_seconds(last_updated)
+        age_seconds = _snapshot_age_seconds(prev_snapshot, unified)
 
         force = request.args.get('force', 'false').lower() == 'true'
         if not force and prev_snapshot.get('courses') and age_seconds < threshold_seconds:
@@ -772,8 +782,7 @@ def background_refresh_attendance():
             if not force:
                 refreshed_unified = data_manager.get_unified_dashboard(account_id) or {}
                 refreshed_snap = refreshed_unified.get('attendance_snapshot') or {}
-                refreshed_lu = refreshed_snap.get('last_updated') or refreshed_unified.get('last_updated')
-                refreshed_age = _parse_snapshot_age_seconds(refreshed_lu)
+                refreshed_age = _snapshot_age_seconds(refreshed_snap, refreshed_unified)
                 if refreshed_snap.get('courses') and refreshed_age < threshold_seconds:
                     return jsonify({
                         'success': True,

@@ -485,3 +485,15 @@ def test_lms_service_get_cached_options_non_blocking():
     svc._memory_cache[f'assignments_options:{account_id}'] = (datetime.now() - timedelta(minutes=1), sample)
     assert svc.get_cached_options(account_id, 'assignments') is None
 
+
+def test_snapshot_age_seconds_uses_freshest_of_last_updated_and_scraped_at():
+    from app.routes.attendance import _snapshot_age_seconds
+    from datetime import timezone as dt_tz
+
+    old_iso = (datetime.now(dt_tz.utc) - timedelta(days=10)).isoformat().replace('+00:00', 'Z')
+    fresh_iso = (datetime.now(dt_tz.utc) - timedelta(seconds=30)).isoformat().replace('+00:00', 'Z')
+
+    # Even when unified.last_updated is 10 days old, a recent scraped_at on attendance_snapshot is respected
+    age = _snapshot_age_seconds({'scraped_at': fresh_iso}, {'last_updated': old_iso})
+    assert 0 <= age < 120
+

@@ -15,7 +15,7 @@ from app.utils.lms_logger import (
 from app.models.account import CMSAccount
 import threading
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from bs4 import BeautifulSoup
 
 
@@ -380,6 +380,7 @@ class EnhancedCMSScraper(BahriaCMSScraper):
                 if soup:
                     attendance_data = self.parse_attendance(soup)
                     if attendance_data and 'courses' in attendance_data and not attendance_data.get('error'):
+                        attendance_data['last_updated'] = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
                         self.save_data(target_username, 'attendance', attendance_data)
                         return attendance_data
         except Exception as e:
@@ -447,7 +448,7 @@ class EnhancedCMSScraper(BahriaCMSScraper):
         Falls back to standard flow if atomic macro fails.
         """
         import logging
-        from datetime import datetime
+        from datetime import datetime, timezone
         logger = logging.getLogger(__name__)
         target_username = username or self.account.cms_username
         from app.routes.auth import resolve_institute_id
@@ -842,7 +843,7 @@ class MultiAccountScraperManager:
     
     def get_sync_status(self, account_id: str) -> dict:
         """Get live sync status for an account (thread-safe, memory first, then disk)"""
-        from datetime import datetime
+        from datetime import datetime, timezone
         with self._lock:
             status = self._active_sync_status.get(account_id)
             if status:
@@ -886,7 +887,7 @@ class MultiAccountScraperManager:
 
     def _update_sync_status(self, account_id: str, **kwargs):
         """Internal helper to update active status in memory and persist key milestones"""
-        from datetime import datetime, timedelta
+        from datetime import datetime, timezone, timedelta
         from app.utils.data_manager import data_manager
         with self._lock:
             if account_id not in self._active_sync_status:
@@ -987,7 +988,7 @@ class MultiAccountScraperManager:
                         except CMSSurveyRequiredError:
                             print(f"[{account_id}] Survey block detected in concurrent LMS worker! Pausing sync.")
                             worker_info['survey_blocked'] = True
-                            from datetime import datetime, timedelta
+                            from datetime import datetime, timezone, timedelta
                             now = datetime.now()
                             self._update_sync_status(
                                 account_id,
@@ -1184,7 +1185,7 @@ class MultiAccountScraperManager:
         """Parse and save atomic sync bundle directly into data manager and session without separate scraper requests."""
         import time
         from bs4 import BeautifulSoup
-        from datetime import datetime
+        from datetime import datetime, timezone
         from app.utils.data_manager import data_manager
 
         if data_types is None:
@@ -1436,7 +1437,7 @@ class MultiAccountScraperManager:
 
     def start_staged_atomic_ingestion(self, account: CMSAccount, atomic_bundle: dict, data_types=None, step_delay: float = None) -> threading.Thread:
         """Run staged atomic bundle ingestion in background thread for new user onboarding stepper."""
-        from datetime import datetime, timedelta
+        from datetime import datetime, timezone, timedelta
         if step_delay is None:
             try:
                 from flask import current_app
@@ -1505,7 +1506,7 @@ class MultiAccountScraperManager:
 
     def scrape_account_data(self, account: CMSAccount, data_types=None):
         """Scrape data for a specific account with granular progress reporting"""
-        from datetime import datetime, timedelta
+        from datetime import datetime, timezone, timedelta
         if data_types is None:
             data_types = ['profile', 'timetable', 'attendance', 'community_service', 'gpa', 'assignments']
         

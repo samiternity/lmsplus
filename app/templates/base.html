@@ -315,8 +315,63 @@
                         localStorage.removeItem(k);
                     }
                 }
+                sessionStorage.removeItem('unitrack_lms_warm_ts');
+                sessionStorage.removeItem('unitrack_att_bg_ts');
             } catch (e) {}
         };
+
+        // Shared low-priority LMS session warmer (15-min per-tab throttle)
+        window.warmUnitrackLmsSession = async function (customHeaders) {
+            const WARM_KEY = 'unitrack_lms_warm_ts';
+            const WARM_TTL_MS = 15 * 60 * 1000;
+            try {
+                const lastWarm = parseInt(sessionStorage.getItem(WARM_KEY) || '0', 10);
+                if (lastWarm && (Date.now() - lastWarm) < WARM_TTL_MS) {
+                    return { skipped: true };
+                }
+            } catch (e) {}
+
+            const headers = customHeaders || { 'Content-Type': 'application/json' };
+            if (!headers['X-CSRFToken']) {
+                const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content');
+                if (csrfToken) headers['X-CSRFToken'] = csrfToken;
+            }
+
+            try {
+                const res = await fetch('/lms/api/session/warm', {
+                    method: 'POST',
+                    headers,
+                    body: '{}',
+                    priority: 'low',
+                });
+                const data = res.ok ? await res.json() : null;
+                if (data && data.success) {
+                    try { sessionStorage.setItem(WARM_KEY, String(Date.now())); } catch (e) {}
+                }
+                return data;
+            } catch (e) {
+                return null;
+            }
+        };
+
+        // Auto-warm LMS session on all non-scraper authenticated pages (Assignment Monitor,
+        // Timetable, Results, Community Service, Settings, etc.). Dashboard and Attendance
+        // coordinate warming sequentially with their attendance refresh; live LMS scraper
+        // pages already authenticate directly.
+        {% if current_user.is_authenticated and current_user.cms_account and not is_syncing and request.endpoint not in ['main.dashboard', 'attendance.attendance', 'main.sync_screen', 'lms.assignments_new', 'lms.lecture_notes', 'lms.quizzes'] %}
+        document.addEventListener('DOMContentLoaded', function () {
+            const runWarm = () => {
+                if (typeof window.warmUnitrackLmsSession === 'function') {
+                    window.warmUnitrackLmsSession();
+                }
+            };
+            if ('scheduler' in window && 'postTask' in window.scheduler) {
+                window.scheduler.postTask(runWarm, { priority: 'background', delay: 900 }).catch(() => {});
+            } else {
+                setTimeout(runWarm, 900);
+            }
+        });
+        {% endif %}
     </script>
 
     <!-- Page-specific scripts -->
