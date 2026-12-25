@@ -1773,6 +1773,8 @@ export default {
       const isZip = url.pathname === '/zip' || url.pathname === '/bulk-zip';
       
       if (!isZip && nativeForm) {
+        const dlT0 = Date.now();
+        const dlColo = request.cf?.colo || null;
         const controller = new AbortController();
         request.signal.addEventListener('abort', () => controller.abort(), {once: true});
         if (request.signal.aborted) controller.abort();
@@ -1793,6 +1795,9 @@ export default {
           headers.set('Cache-Control', 'private, no-store');
           headers.set('Access-Control-Allow-Origin', '*');
           headers.set('Content-Disposition', `attachment; filename="${filename.replace(/[^\x20-\x7e]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(filename)}`);
+          for (const [k, v] of Object.entries(buildEdgeTimingHeaders({ target_ms: Date.now() - dlT0, hops: 1 }, dlColo))) {
+            headers.set(k, v);
+          }
           return new Response(upstream.body, {headers});
         } catch (error) {
           controller.abort();
@@ -1822,6 +1827,8 @@ export default {
         newRes.headers.delete("X-Worker-Debug-Log");
         return newRes;
       } else {
+        const zipT0 = Date.now();
+        const zipColo = request.cf?.colo || null;
         const zipFilename = form?.get('filename') || url.searchParams.get('filename') || "download.zip";
         
         let plan;
@@ -1830,6 +1837,7 @@ export default {
         } catch (error) {
           return zipFailure(error.message, error.status || 502, nativeForm);
         }
+        const prepareMs = Date.now() - zipT0;
         const { readable, writable } = plan.total === null ? new TransformStream() : new FixedLengthStream(plan.total);
         const writer = writable.getWriter();
         writer.closed.catch(() => plan.controller.abort());
@@ -2002,12 +2010,20 @@ export default {
 
         const safeCleanFilename = zipFilename.replace(/["\\/\x00-\x1f\x7f]/g, '_').trim() || "download.zip";
         const asciiFilename = safeCleanFilename.replace(/[^\x20-\x7E]/g, '_');
+        const timingHeaders = buildEdgeTimingHeaders({
+          prepare_ms: prepareMs,
+          file_count: plan.files.length,
+        }, zipColo);
+        timingHeaders["Access-Control-Expose-Headers"] =
+          "Server-Timing, X-Edge-Timing, X-Edge-Colo, X-Final-Url, X-Zip-File-Count";
         return new Response(readable, {
           headers: {
             "Content-Type": "application/zip",
             "Content-Disposition": `attachment; filename="${asciiFilename}"; filename*=UTF-8''${encodeURIComponent(safeCleanFilename)}`,
             "Access-Control-Allow-Origin": "*",
-            "Cache-Control": "private, no-store"
+            "Cache-Control": "private, no-store",
+            "X-Zip-File-Count": String(plan.files.length),
+            ...timingHeaders,
           }
         });
       }
