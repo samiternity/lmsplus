@@ -30,8 +30,10 @@ function setup() {
     click() {if(!this.disabled) this.onclick?.();}
     submit() {submissions.push(this);}
   }
-  for (const id of ['lectureDownloadPanel','lectureDownloadStatus','lectureDownloadParts','lectureDownloadHeading','lectureDownloadReview','lectureDownloadClose','lectureDownloadFeedback','lectureDownloadRecovery','lectureDownloadToolbar','lectureDownloadButtonLabel','lectureDownloadSelectedLabel','lectureDownloadSelectedCount','lectureDownloadAnnouncement','downloadSelectedBtn']) nodes[id]=new Element();
+  for (const id of ['lectureDownloadPanel','lectureDownloadStatus','lectureDownloadParts','lectureDownloadHeading','lectureDownloadReview','lectureDownloadClose','lectureDownloadFeedback','lectureDownloadRecovery','lectureDownloadToolbar','lectureDownloadButtonLabel','lectureDownloadSelectedLabel','lectureDownloadAnnouncement','downloadSelectedBtn','lectureSelectionDock','lectureDockFeedback','lectureDockRecovery','lectureDockStatusRow']) nodes[id]=new Element();
   nodes.downloadSelectedBtn.dataset={selectedCount:'0',selectedFileCount:'0'};
+  nodes.lectureDockStatusRow.hidden=true;
+  nodes.lectureDockRecovery.hidden=true;
   nodes.lectureDownloadPanel.hidden=true;
   nodes.lectureNotesScript={dataset:{downloadOrigin:'https://downloads.example.test'}};
   const instruction = (count,start=0) => ({count,start,end:start+count,weeks:[1,2], filename:'Lectures.zip',
@@ -217,10 +219,9 @@ test('handoff lives inside button for three seconds; errors cancel reset', async
   assert.equal(nodes.lectureDownloadButtonLabel.textContent,'Download All');
 });
 
-test('downloadSelectedAsZip posts JSON with CSRF token, streams single file via /download, and animates selected button', async()=>{
+test('downloadSelectedAsZip posts JSON with CSRF token, streams single file via /download, and animates dock button', async()=>{
   const {context,nodes,submissions,runReset}=setup();
   nodes.downloadSelectedBtn.dataset={selectedCount:'1',selectedFileCount:'1'};
-  nodes.lectureDownloadSelectedCount.textContent='1';
   let captured;
   const rawPart={count:1,start:0,end:1,weeks:[2],filename:'Week02_lecture.pdf',method:'POST',
     download_url:'https://downloads.example.test/download',expires_at:Date.now()/1000+900,
@@ -229,9 +230,8 @@ test('downloadSelectedAsZip posts JSON with CSRF token, streams single file via 
   context.fetch=(url,opts)=>{captured={url,opts}; return new Promise(done=>{resolve=done;});};
   const pending=context.downloadSelectedAsZip('Fall','CS101',['https://lms.bahria.edu.pk/1']);
   assert.equal(nodes.lectureDownloadToolbar.attributes['data-download-target'],'selected');
-  assert.equal(nodes.lectureDownloadToolbar.attributes['data-download-state'],'preparing');
+  assert.equal(nodes.lectureSelectionDock.attributes['data-download-state'],'preparing');
   assert.equal(nodes.lectureDownloadSelectedLabel.textContent,'Preparing…');
-  assert.equal(nodes.lectureDownloadSelectedCount.hidden,true);
   await new Promise(done=>setImmediate(done));
   resolve({ok:true,json:async()=>({success:true,manifest:'sel-hash',total_files:1,selected_only:true,parts:[rawPart]})});
   await pending;
@@ -244,11 +244,10 @@ test('downloadSelectedAsZip posts JSON with CSRF token, streams single file via 
   assert.equal(submissions.length,1);
   assert.equal(submissions[0].action,'https://downloads.example.test/download');
   assert.equal(nodes.lectureDownloadSelectedLabel.textContent,'Sent to browser');
-  assert.equal(nodes.lectureDownloadSelectedCount.hidden,true);
+  assert.equal(nodes.lectureSelectionDock.attributes['data-download-state'],'handoff');
   runReset();
-  assert.equal(nodes.lectureDownloadSelectedLabel.textContent,'Download Selected');
-  assert.equal(nodes.lectureDownloadSelectedCount.hidden,false);
-  assert.equal(nodes.lectureDownloadToolbar.attributes['data-download-state'],'idle');
+  assert.equal(nodes.lectureDownloadSelectedLabel.textContent,'Download File');
+  assert.equal(nodes.lectureSelectionDock.attributes['data-download-state'],'idle');
 });
 
 test('selection cache isolates Download Selected from Download All and different subsets', async()=>{
@@ -295,7 +294,7 @@ test('multi-part selected download and Split ZIP recovery preserve selected_urls
   assert.equal(splitBody.manifest,'sel-hash');
   assert.deepEqual(splitBody.selected_urls,urls);
 
-  // Single-ZIP selected error -> Split ZIP preserves selected_urls
+  // Single-ZIP selected error -> in-dock Split ZIP recovery preserves selected_urls
   const subset=['https://lms.bahria.edu.pk/1','https://lms.bahria.edu.pk/2','https://lms.bahria.edu.pk/3','https://lms.bahria.edu.pk/4'];
   let recoveryBody=null;
   context.fetch=async(url,opts)=>{
@@ -305,8 +304,10 @@ test('multi-part selected download and Split ZIP recovery preserve selected_urls
   await context.downloadSelectedAsZip('Fall','CS101',subset);
   const frame=context.document.body.children.filter(el=>el.tagName==='iframe').at(-1);
   messages[0]({source:frame.contentWindow,origin:'https://downloads.example.test',data:{type:'lecture-zip-error',error:'File too large.'}});
-  assert.equal(nodes.lectureDownloadRecovery.hidden,false);
-  nodes.lectureDownloadRecovery.click();
+  assert.equal(nodes.lectureDockStatusRow.hidden,false);
+  assert.equal(nodes.lectureDockFeedback.textContent,'File too large.');
+  assert.equal(nodes.lectureDockRecovery.hidden,false);
+  nodes.lectureDockRecovery.click();
   await new Promise(done=>setImmediate(done));
   assert.equal(recoveryBody.part_size,2);
   assert.deepEqual(recoveryBody.selected_urls,subset);

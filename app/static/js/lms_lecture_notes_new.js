@@ -13,6 +13,9 @@ document.addEventListener('DOMContentLoaded', function() {
     const downloadAllBtn = document.getElementById('downloadAllBtn');
     const downloadSelectedBtn = document.getElementById('downloadSelectedBtn');
     const selectAllLecturesCheckbox = document.getElementById('selectAllLectures');
+    const lectureSelectionDock = document.getElementById('lectureSelectionDock');
+    const lectureDockSelectAll = document.getElementById('lectureDockSelectAll');
+    const lectureDockClear = document.getElementById('lectureDockClear');
     const loadingOverlay = document.getElementById('loadingOverlay');
     const notificationBanner = document.getElementById('notificationBanner');
     const lectureNotesContainer = document.getElementById('lectureNotesContainer');
@@ -159,13 +162,21 @@ document.addEventListener('DOMContentLoaded', function() {
         // Header Select All checkbox
         if (selectAllLecturesCheckbox) {
             selectAllLecturesCheckbox.addEventListener('change', function() {
-                const checked = this.checked;
-                tableBody.querySelectorAll('.lecture-row-checkbox').forEach(cb => {
-                    cb.checked = checked;
-                    const row = cb.closest('tr');
-                    if (row) row.classList.toggle('lecture-row-selected', checked);
-                });
-                syncLectureSelectionFromDom();
+                setAllLectureRowsChecked(this.checked);
+            });
+        }
+
+        // Dock Select All button
+        if (lectureDockSelectAll) {
+            lectureDockSelectAll.addEventListener('click', function() {
+                setAllLectureRowsChecked(true);
+            });
+        }
+
+        // Dock Clear button
+        if (lectureDockClear) {
+            lectureDockClear.addEventListener('click', function() {
+                setAllLectureRowsChecked(false);
             });
         }
 
@@ -437,6 +448,15 @@ document.addEventListener('DOMContentLoaded', function() {
         if (badge) badge.style.display = 'none';
     }
     
+    function setAllLectureRowsChecked(checked) {
+        tableBody.querySelectorAll('.lecture-row-checkbox').forEach(cb => {
+            cb.checked = checked;
+            const row = cb.closest('tr');
+            if (row) row.classList.toggle('lecture-row-selected', checked);
+        });
+        syncLectureSelectionFromDom();
+    }
+
     function clearLectureSelection() {
         selectedLectureUrls.clear();
         selectedCourseKey = null;
@@ -444,7 +464,7 @@ document.addEventListener('DOMContentLoaded', function() {
             selectAllLecturesCheckbox.checked = false;
             selectAllLecturesCheckbox.indeterminate = false;
         }
-        updateSelectedDownloadUI(0, 0);
+        updateSelectedDownloadUI(0, 0, 0);
     }
 
     function getSelectedLectureUrls() {
@@ -461,29 +481,60 @@ document.addEventListener('DOMContentLoaded', function() {
         return urls;
     }
 
-    function updateSelectedDownloadUI(selectedRowsCount, selectedFilesCount) {
+    function updateSelectedDownloadUI(selectedRowsCount, selectedFilesCount, totalSelectableRows = 0) {
         const btn = downloadSelectedBtn;
-        const countBadge = document.getElementById('lectureDownloadSelectedCount');
+        const dock = lectureSelectionDock;
+        const countEl = document.getElementById('lectureDockCount');
+        const sepEl = document.getElementById('lectureDockSep');
+        const selectAllEl = lectureDockSelectAll;
+        const labelEl = document.getElementById('lectureDownloadSelectedLabel');
+        const statusRow = document.getElementById('lectureDockStatusRow');
+        const dockFeedback = document.getElementById('lectureDockFeedback');
+        const dockRecovery = document.getElementById('lectureDockRecovery');
         const toolbar = document.getElementById('lectureDownloadToolbar');
         const isBusy = toolbar?.getAttribute('data-download-state') === 'preparing';
-        if (countBadge) {
-            countBadge.textContent = String(selectedRowsCount);
-            const activeTarget = toolbar?.getAttribute('data-download-target');
-            const activeState = toolbar?.getAttribute('data-download-state');
-            const hideForStatus = activeTarget === 'selected' && (activeState === 'preparing' || activeState === 'handoff');
-            countBadge.hidden = selectedRowsCount === 0 || hideForStatus;
+        const isOpen = selectedRowsCount > 0;
+        const allSelected = totalSelectableRows > 0 && selectedRowsCount >= totalSelectableRows;
+
+        if (dock) {
+            dock.setAttribute('data-open', String(isOpen));
+            dock.setAttribute('aria-hidden', String(!isOpen));
+            dock.inert = !isOpen;
+            if (!isOpen) {
+                dock.setAttribute('data-download-state', 'idle');
+                if (dockFeedback) dockFeedback.textContent = '';
+                if (dockRecovery) dockRecovery.hidden = true;
+                if (statusRow) statusRow.hidden = true;
+            }
         }
+        if (lectureNotesContainer) {
+            lectureNotesContainer.classList.toggle('has-selection-dock', isOpen);
+        }
+        if (countEl) {
+            countEl.textContent = allSelected && totalSelectableRows > 1
+                ? `All ${selectedRowsCount} selected`
+                : `${selectedRowsCount} selected`;
+        }
+        if (sepEl) sepEl.hidden = !isOpen || allSelected;
+        if (selectAllEl) selectAllEl.hidden = !isOpen || allSelected;
+
         if (btn) {
-            btn.classList.toggle('has-selection', selectedRowsCount > 0);
-            btn.disabled = isBusy || selectedRowsCount === 0;
+            btn.disabled = isBusy || !isOpen;
             btn.dataset.selectedCount = String(selectedRowsCount);
             btn.dataset.selectedFileCount = String(selectedFilesCount);
-            if (selectedRowsCount === 0) {
-                btn.setAttribute('title', 'Select one or more lectures to download');
-            } else if (selectedFilesCount === 1) {
-                btn.setAttribute('title', 'Download 1 selected lecture file directly');
-            } else {
-                btn.setAttribute('title', `Download ${selectedFilesCount} files from ${selectedRowsCount} selected lecture${selectedRowsCount === 1 ? '' : 's'} as ZIP`);
+            const activeTarget = toolbar?.getAttribute('data-download-target');
+            const activeState = toolbar?.getAttribute('data-download-state');
+            if (!(activeTarget === 'selected' && (activeState === 'preparing' || activeState === 'handoff'))) {
+                if (labelEl) {
+                    labelEl.textContent = selectedFilesCount === 1 ? 'Download File' : 'Download ZIP';
+                }
+                if (!isOpen) {
+                    btn.setAttribute('title', 'Select one or more lectures to download');
+                } else if (selectedFilesCount === 1) {
+                    btn.setAttribute('title', 'Download 1 selected lecture file directly');
+                } else {
+                    btn.setAttribute('title', `Download ${selectedFilesCount} files from ${selectedRowsCount} selected lecture${selectedRowsCount === 1 ? '' : 's'} as ZIP`);
+                }
             }
         }
     }
@@ -516,7 +567,7 @@ document.addEventListener('DOMContentLoaded', function() {
         if (lectureDownloadSingle && lectureDownloadSingle.selectionKey !== '__all__') {
             lectureDownloadSingle = null;
         }
-        updateSelectedDownloadUI(checkedRows, selectedFiles);
+        updateSelectedDownloadUI(checkedRows, selectedFiles, checkboxes.length);
     }
 
     function displayLectureNotes(notes) {
@@ -531,7 +582,6 @@ document.addEventListener('DOMContentLoaded', function() {
         if (!notes || notes.length === 0) {
             hideAllStates();
             if (downloadAllBtn) downloadAllBtn.style.display = 'none';
-            if (downloadSelectedBtn) downloadSelectedBtn.style.display = 'none';
             
             emptyState.classList.remove('animate-fade-in-scale');
             void emptyState.offsetWidth;
@@ -558,7 +608,6 @@ document.addEventListener('DOMContentLoaded', function() {
         updateLectureColumnVisibility(hasFiles);
 
         if (downloadAllBtn) downloadAllBtn.style.display = hasFiles ? 'inline-flex' : 'none';
-        if (downloadSelectedBtn) downloadSelectedBtn.style.display = hasFiles ? 'inline-flex' : 'none';
         syncLectureSelectionFromDom();
         
         // Show table with fade-in-scale
@@ -718,7 +767,6 @@ document.addEventListener('DOMContentLoaded', function() {
         updateRefreshVisibility();
         lectureNotesContainer.style.display = 'none';
         if (downloadAllBtn) downloadAllBtn.style.display = 'none';
-        if (downloadSelectedBtn) downloadSelectedBtn.style.display = 'none';
         emptyState.style.display = 'none';
         errorState.style.display = 'none';
     }
@@ -765,7 +813,9 @@ document.addEventListener('DOMContentLoaded', function() {
     const lectureDownloadOrigin = document.getElementById('lectureNotesScript')?.dataset.downloadOrigin;
     document.addEventListener('visibilitychange', () => {
         const toolbar = document.getElementById('lectureDownloadToolbar');
+        const dock = document.getElementById('lectureSelectionDock');
         toolbar?.setAttribute('data-motion-paused', String(document.hidden));
+        dock?.setAttribute('data-motion-paused', String(document.hidden));
     });
 
     function setLectureDownloadMotion(state, target = null) {
@@ -777,9 +827,14 @@ document.addEventListener('DOMContentLoaded', function() {
         }
         const activeTarget = target || toolbar.getAttribute?.('data-download-target') || 'all';
         const isSelectedTarget = activeTarget === 'selected';
+        const dock = document.getElementById('lectureSelectionDock');
         toolbar.setAttribute('data-download-target', activeTarget);
         toolbar.setAttribute('data-download-state', state);
         toolbar.setAttribute('data-motion-paused', String(document.hidden));
+        if (dock) {
+            dock.setAttribute('data-download-state', isSelectedTarget ? state : 'idle');
+            dock.setAttribute('data-motion-paused', String(document.hidden));
+        }
 
         const selectedBtn = document.getElementById('downloadSelectedBtn');
         const activeBtn = isSelectedTarget ? selectedBtn : downloadAllBtn;
@@ -789,26 +844,28 @@ document.addEventListener('DOMContentLoaded', function() {
 
         const allLabel = document.getElementById('lectureDownloadButtonLabel');
         const selectedLabel = document.getElementById('lectureDownloadSelectedLabel');
-        const selectedCountBadge = document.getElementById('lectureDownloadSelectedCount');
-        const feedback = document.getElementById('lectureDownloadFeedback');
+        const feedback = isSelectedTarget
+            ? (document.getElementById('lectureDockFeedback') || document.getElementById('lectureDownloadFeedback'))
+            : document.getElementById('lectureDownloadFeedback');
+        const statusRow = document.getElementById('lectureDockStatusRow');
         const announcement = document.getElementById('lectureDownloadAnnouncement');
 
+        const filesCount = Number(selectedBtn?.dataset?.selectedFileCount || selectedBtn?.dataset?.selectedCount || 0);
+        const selectedIdleText = filesCount === 1 ? 'Download File' : 'Download ZIP';
         const activeLabel = isSelectedTarget ? selectedLabel : allLabel;
-        const idleText = isSelectedTarget ? 'Download Selected' : 'Download All';
+        const idleText = isSelectedTarget ? selectedIdleText : 'Download All';
         const text = state === 'preparing' ? 'Preparing…' : state === 'handoff' ? 'Sent to browser' : idleText;
 
         if (isSelectedTarget) {
             if (allLabel) allLabel.textContent = 'Download All';
             if (selectedLabel) selectedLabel.textContent = text;
-            if (selectedCountBadge) {
-                const count = Number(selectedBtn?.dataset?.selectedCount || selectedCountBadge.textContent || 0);
-                selectedCountBadge.hidden = count === 0 || state === 'preparing' || state === 'handoff';
+            if (statusRow) {
+                statusRow.hidden = !(state === 'error' && feedback?.textContent);
             }
             if (state === 'handoff') {
                 selectedBtn?.setAttribute?.('title', 'Sent to browser. Click again to retry.');
             } else if (selectedBtn) {
                 const rowsCount = Number(selectedBtn.dataset?.selectedCount || 0);
-                const filesCount = Number(selectedBtn.dataset?.selectedFileCount || rowsCount);
                 if (rowsCount === 0) {
                     selectedBtn.setAttribute?.('title', 'Select one or more lectures to download');
                 } else if (filesCount === 1) {
@@ -818,7 +875,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 }
             }
         } else {
-            if (selectedLabel) selectedLabel.textContent = 'Download Selected';
+            if (selectedLabel) selectedLabel.textContent = selectedIdleText;
             if (allLabel) allLabel.textContent = text;
             downloadAllBtn?.setAttribute?.('title', state === 'handoff' ? 'Sent to browser. Click again to retry.' : 'Download all lecture files as ZIP');
         }
@@ -895,7 +952,9 @@ document.addEventListener('DOMContentLoaded', function() {
         document.body.appendChild(form);
         form.submit();
         form.remove();
-        status.textContent = status === document.getElementById('lectureDownloadFeedback') ? '' : 'Sent to browser.';
+        const isInlineFeedback = status === document.getElementById('lectureDownloadFeedback') ||
+            status === document.getElementById('lectureDockFeedback');
+        status.textContent = isInlineFeedback ? '' : 'Sent to browser.';
         setLectureDownloadMotion('handoff', target);
     }
 
@@ -977,17 +1036,27 @@ document.addEventListener('DOMContentLoaded', function() {
         const triggerBtn = isSelected ? selectedBtn : downloadAllBtn;
         if (downloadAllBtn?.disabled) return;
         const panel = document.getElementById('lectureDownloadPanel');
-        const feedback = document.getElementById('lectureDownloadFeedback');
-        const recovery = document.getElementById('lectureDownloadRecovery');
+        const toolbarFeedback = document.getElementById('lectureDownloadFeedback');
+        const toolbarRecovery = document.getElementById('lectureDownloadRecovery');
+        const dockFeedback = document.getElementById('lectureDockFeedback');
+        const dockRecovery = document.getElementById('lectureDockRecovery');
+        const dockStatusRow = document.getElementById('lectureDockStatusRow');
+        const feedback = (isSelected && dockFeedback) ? dockFeedback : toolbarFeedback;
+        const recovery = (isSelected && dockRecovery) ? dockRecovery : toolbarRecovery;
         const requestId = ++lectureDownloadRequest;
         const selectionKey = isSelected ? [...new Set(selectedUrls)].sort().join('\n') : '__all__';
         panel.hidden = true;
-        recovery.hidden = true;
+        if (toolbarRecovery) toolbarRecovery.hidden = true;
+        if (dockRecovery) dockRecovery.hidden = true;
+        if (dockStatusRow) dockStatusRow.hidden = true;
         const restart = (nextPartSize = null) => startLectureDownload(semester, course, selectedUrls, nextPartSize);
         const startSingle = part => {
             submitLectureDownload(part, feedback, () => {
-                recovery.hidden = part.count <= 1;
-                recovery.onclick = () => restart(Math.ceil(part.count / 2));
+                if (recovery) {
+                    recovery.hidden = part.count <= 1;
+                    recovery.onclick = () => restart(Math.ceil(part.count / 2));
+                }
+                if (isSelected && dockStatusRow) dockStatusRow.hidden = false;
             }, target);
         };
         // Reuse prepared instructions for a synchronous, user-initiated retry if the browser blocked the first request.
@@ -1043,6 +1112,10 @@ document.addEventListener('DOMContentLoaded', function() {
             const context = {params, selectedUrls, target, manifest: data.manifest, requestId, review};
             data.parts.forEach((part, index) => list.appendChild(renderLecturePart(part, context, `Part ${index + 1}`)));
             panel.hidden = false;
+            panel.scrollIntoView?.({
+                behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches ? 'auto' : 'smooth',
+                block: 'nearest'
+            });
             document.getElementById('lectureDownloadHeading').focus();
         } catch (error) {
             if (requestId !== lectureDownloadRequest) return;
