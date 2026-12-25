@@ -669,29 +669,61 @@
         to { transform: rotate(360deg); }
     }
 
+    #lectureNotesContainer .card-body {
+        padding: 0;
+    }
+
     /* Sticky first column for horizontal scrolling */
     .table-responsive {
         overflow-x: auto;
         -webkit-overflow-scrolling: touch;
     }
-    
+
+    #lectureNotesContainer .table-responsive table {
+        border-collapse: separate;
+        border-spacing: 0;
+        margin-bottom: 0;
+    }
+
     @media (max-width: 768px) {
-        .table-responsive table {
+        #lectureNotesContainer .table-responsive table {
             white-space: nowrap;
         }
-        .table-responsive th:first-child,
-        .table-responsive td:first-child {
+        #lectureNotesContainer .table-responsive th:first-child,
+        #lectureNotesContainer .table-responsive td:first-child {
             position: -webkit-sticky;
             position: sticky;
             left: 0;
             background-color: var(--bg-primary) !important;
             z-index: 10;
-            box-shadow: 2px 0 5px rgba(0,0,0,0.08);
-            border-right: 2px solid var(--primary-color) !important;
+            box-shadow: 4px 0 10px rgba(0, 0, 0, 0.14);
+            border-right: 1px solid var(--border-color) !important;
         }
-        
-        .table-responsive th:first-child {
+        #lectureNotesContainer .table-responsive th:first-child::before,
+        #lectureNotesContainer .table-responsive td:first-child::before {
+            content: '';
+            position: absolute;
+            top: 0;
+            bottom: -1px;
+            right: 100%;
+            width: 16px;
+            background: inherit;
+            pointer-events: none;
+        }
+        #lectureNotesContainer .table-responsive th:first-child {
             z-index: 11;
+            background-color: var(--bg-secondary) !important;
+        }
+        [data-theme="dark"] #lectureNotesContainer .table-responsive th:first-child {
+            background-color: #1e293b !important;
+        }
+        @media (hover: hover) and (pointer: fine) {
+            #lectureNotesContainer .table-responsive tbody tr:hover > td:first-child {
+                background-color: var(--bg-tertiary) !important;
+            }
+            [data-theme="dark"] #lectureNotesContainer .table-responsive tbody tr:hover > td:first-child {
+                background-color: #1e293b !important;
+            }
         }
     }
 
@@ -793,11 +825,15 @@
         opacity: 0;
     }
 
-    /* Staggered Row Animation */
+    /* Staggered Row Animation (opacity-only so sticky first-column compositing stays rock-solid) */
+    @keyframes fadeInRow {
+        from { opacity: 0; }
+        to { opacity: 1; }
+    }
     tr.animate-row {
         opacity: 0;
-        animation: fadeInUp 0.5s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-        animation-delay: calc(var(--row-idx) * 40ms);
+        animation: fadeInRow 240ms cubic-bezier(0.23, 1, 0.32, 1) forwards;
+        animation-delay: calc(var(--row-idx) * 24ms);
     }
     
     /* Button Hover Enhancements */
@@ -846,8 +882,8 @@
 .lecture-download-toolbar { flex-wrap: wrap; justify-content: flex-end; --lecture-ease-out: cubic-bezier(0.23, 1, 0.32, 1); }
 .lecture-download-feedback { font-size: .8125rem; color: var(--text-secondary); }
 /* Lecture selection checkboxes & row tint (Operate mode + accessible custom checkbox) */
-.lecture-select-col { width: 48px; min-width: 48px; text-align: center; vertical-align: middle; }
-.lecture-checkbox-label { display: inline-flex; align-items: center; justify-content: center; min-inline-size: 36px; min-block-size: 36px; margin: 0; cursor: pointer; }
+.lecture-select-col { width: 48px; min-width: 48px; text-align: center; vertical-align: middle; padding-inline: 0.25rem !important; }
+.lecture-checkbox-label { display: inline-flex; align-items: center; justify-content: center; width: 100%; min-inline-size: 36px; min-block-size: 36px; margin: 0; cursor: pointer; }
 .lecture-select-checkbox {
     --cb-size: 1.125rem;
     --cb-icon-size: 0.72rem;
@@ -939,6 +975,15 @@
 }
 
 /* Download Selected button: restrained muted idle -> crisp primary active */
+#lectureDownloadToolbar #downloadSelectedBtn,
+#lectureDownloadToolbar #downloadAllBtn {
+    min-block-size: 36px;
+    padding: 0.4375rem 0.875rem;
+    font-size: 0.8125rem;
+    font-weight: 500;
+    line-height: 1.25;
+    border-radius: 6px;
+}
 #lectureDownloadToolbar #downloadSelectedBtn {
     position: relative;
     overflow: hidden;
@@ -948,7 +993,6 @@
     background: transparent !important;
     border: 1px solid var(--border-color) !important;
     color: var(--text-muted) !important;
-    border-radius: 6px;
     transition: transform 140ms var(--lecture-ease-out), background-color 180ms ease, border-color 180ms ease, color 180ms ease, box-shadow 180ms ease, opacity 180ms ease !important;
 }
 [data-theme="dark"] #lectureDownloadToolbar #downloadSelectedBtn:disabled {
@@ -963,8 +1007,8 @@
     cursor: not-allowed;
 }
 #lectureDownloadToolbar #downloadSelectedBtn.has-selection {
-    background: var(--primary-color) !important;
-    border-color: var(--primary-color) !important;
+    background: #2563eb !important;
+    border-color: #3b82f6 !important;
     color: #ffffff !important;
     box-shadow: 0 2px 8px rgba(37, 99, 235, 0.28);
     opacity: 1;
@@ -980,14 +1024,15 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    min-inline-size: 1.35rem;
-    padding: 0.0625rem 0.425rem;
+    min-inline-size: 1.25rem;
+    min-block-size: 1.15rem;
+    padding: 0 0.4rem;
     border-radius: 999px;
     background: rgba(255, 255, 255, 0.2);
     color: #ffffff;
     font-size: 0.75rem;
     font-weight: 600;
-    line-height: 1.25;
+    line-height: 1.15rem;
     font-variant-numeric: tabular-nums;
     opacity: 1;
     transform: scale(1);
@@ -1022,8 +1067,8 @@
 @media (hover: hover) and (pointer: fine) {
     #lectureDownloadToolbar #downloadAllBtn:hover:not(:disabled) { border-color: var(--primary-color); }
     #lectureDownloadToolbar #downloadSelectedBtn.has-selection:hover:not(:disabled) {
-        background: var(--primary-hover) !important;
-        border-color: var(--primary-hover) !important;
+        background: #1d4ed8 !important;
+        border-color: #2563eb !important;
         box-shadow: 0 4px 12px rgba(37, 99, 235, 0.36);
     }
 }
@@ -1059,6 +1104,9 @@
     .lecture-download-part { column-gap: .5rem; }
     .lecture-download-files li { align-items: stretch; flex-direction: column; gap: .375rem; }
     .lecture-download-feedback { flex-basis: 100%; text-align: right; }
+    #lectureDownloadToolbar { width: 100%; }
+    #lectureDownloadToolbar #downloadSelectedBtn,
+    #lectureDownloadToolbar #downloadAllBtn { min-inline-size: 0; flex: 1 1 0; }
 }
 </style>
 {% endblock %}
