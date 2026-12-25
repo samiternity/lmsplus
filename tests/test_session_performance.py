@@ -405,3 +405,47 @@ def test_fetch_lms_page_uses_single_shot_lms_fetch_when_session_cold(monkeypatch
     atomic_mock.assert_called_once_with(account_id, 'https://lms.bahria.edu.pk/Student/Assignments.php?s=20261')
     gateway_mock.assert_not_called()
 
+
+def test_create_authenticated_session_atomic_gateway_does_not_hit_time_unbound_local(monkeypatch):
+    monkeypatch.setenv('LMS_WORKER_ORIGIN', 'https://worker.example.test')
+    monkeypatch.setenv('LMS_WORKER_PROXY_KEY', 'a' * 64)
+    account_id = 'warm-atomic-gw-acct'
+    scraper = LMSScraperService()
+    scraper.invalidate_session_cache(account_id)
+
+    monkeypatch.setattr(scraper, '_try_cached_session', lambda aid: None)
+
+    fake_account = Mock()
+    fake_account.cms_username = '02-136242-013'
+    fake_account.cms_password = 'secret'
+    fake_account.institute_id = '2'
+
+    monkeypatch.setattr(scraper, '_resolve_cms_account', lambda aid: fake_account)
+    monkeypatch.setattr(scraper, '_store_session_cookies', Mock())
+    monkeypatch.setattr(
+        'app.services.lms_scraper_service.macro_endpoints',
+        lambda *a, **kw: [('Cloudflare', 'https://worker.example.test/?macro=true', 10)],
+    )
+
+    fake_resp = requests.Response()
+    fake_resp.status_code = 200
+    fake_resp._content = b''
+    fake_resp.headers['X-Final-Url'] = 'https://lms.bahria.edu.pk/Student/Dashboard.php'
+    fake_resp.headers['X-Proxy-Set-Cookie'] = 'PHPSESSID=warm123; Path=/'
+    fake_resp.headers['X-Edge-Colo'] = 'ORD'
+    fake_resp.headers['X-Edge-Timing'] = '{"total_ms":1800,"skipped_dashboard":true}'
+
+    proxy_mock = Mock(return_value=fake_resp)
+    monkeypatch.setattr('app.services.lms_scraper_service.proxy_request', proxy_mock)
+    monkeypatch.setattr(
+        scraper,
+        '_perform_cms_login',
+        Mock(side_effect=AssertionError('Should not fall back to legacy CMS login when atomic gateway succeeds')),
+    )
+
+    session = scraper._create_authenticated_session(account_id)
+
+    assert isinstance(session, requests.Session)
+    assert session.cookies.get('PHPSESSID') == 'warm123'
+    proxy_mock.assert_called_once()
+

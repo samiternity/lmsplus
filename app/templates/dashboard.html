@@ -4,6 +4,11 @@
 
 {% block header_actions %}
 {% if not no_accounts %}
+<!-- Subtle Background Refresh Indicator Pill -->
+<div id="dashboardBgRefreshPill" aria-live="polite" style="display: none; align-items: center; gap: 0.4rem; margin-right: 0.5rem; font-size: 0.75rem; color: var(--text-secondary); background: var(--bg-secondary); padding: 0.35rem 0.75rem; border-radius: 2rem; border: 1px solid var(--border-color); white-space: nowrap; font-weight: 500;">
+    <i class="fas fa-spinner fa-spin" id="dashboardBgRefreshIcon" style="font-size: 0.7rem; opacity: 0.8;"></i>
+    <span id="dashboardBgRefreshText">Updating...</span>
+</div>
 <!-- Refresh Data Button (styled like theme/notification icons) -->
 <div class="refresh-data-widget" style="margin-right: 1rem;">
     <a href="{{ url_for('main.refresh_all_cms_data') }}" class="refresh-data-toggle" id="refreshDataToggle" title="Refresh All Data" 
@@ -1287,7 +1292,7 @@
         });
     }
     
-    // Low-priority background LMS session warming & stale attendance refresh after snapshot paint
+    // Low-priority sequential background LMS session warming & stale attendance refresh after snapshot paint
     {% if not is_syncing %}
     (function scheduleDashboardBackgroundTasks() {
         const WARM_KEY = 'unitrack_lms_warm_ts';
@@ -1295,7 +1300,24 @@
         const ATT_KEY = 'unitrack_att_bg_ts';
         const ATT_TTL_MS = 10 * 60 * 1000;
 
-        const runBackgroundTasks = () => {
+        const pill = document.getElementById('dashboardBgRefreshPill');
+        const pillIcon = document.getElementById('dashboardBgRefreshIcon');
+        const pillText = document.getElementById('dashboardBgRefreshText');
+
+        const showPill = (iconClass, htmlText, autoHideMs = 0) => {
+            if (!pill || !pillIcon || !pillText) return;
+            pillIcon.className = iconClass;
+            pillText.innerHTML = htmlText;
+            pill.style.display = 'inline-flex';
+            if (autoHideMs > 0) {
+                setTimeout(() => { pill.style.display = 'none'; }, autoHideMs);
+            }
+        };
+        const hidePill = () => {
+            if (pill) pill.style.display = 'none';
+        };
+
+        const runBackgroundTasks = async () => {
             const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content');
             const headers = { 'Content-Type': 'application/json' };
             if (csrfToken) headers['X-CSRFToken'] = csrfToken;
@@ -1306,49 +1328,66 @@
                 if (lastWarm && (Date.now() - lastWarm) < WARM_TTL_MS) shouldWarm = false;
             } catch (e) {}
 
-            if (shouldWarm) {
-                fetch('/lms/api/session/warm', {
-                    method: 'POST',
-                    headers,
-                    body: '{}',
-                    priority: 'low',
-                })
-                    .then(res => (res.ok ? res.json() : null))
-                    .then(data => {
-                        if (data && data.success) {
-                            try { sessionStorage.setItem(WARM_KEY, String(Date.now())); } catch (e) {}
-                        }
-                    })
-                    .catch(() => {});
-            }
-
             let shouldRefreshAtt = true;
             try {
                 const lastAtt = parseInt(sessionStorage.getItem(ATT_KEY) || '0', 10);
                 if (lastAtt && (Date.now() - lastAtt) < ATT_TTL_MS) shouldRefreshAtt = false;
             } catch (e) {}
 
+            if (!shouldWarm && !shouldRefreshAtt) return;
+
+            // Run sequentially so CMS logins never overlap for the same student account.
+            // 1. Warm LMS session first so navigating to Assignments/Lectures is instant.
+            if (shouldWarm) {
+                showPill('fas fa-spinner fa-spin', 'Updating...');
+                try {
+                    const res = await fetch('/lms/api/session/warm', {
+                        method: 'POST',
+                        headers,
+                        body: '{}',
+                        priority: 'low',
+                    });
+                    const data = res.ok ? await res.json() : null;
+                    if (data && data.success) {
+                        try { sessionStorage.setItem(WARM_KEY, String(Date.now())); } catch (e) {}
+                    }
+                } catch (e) {}
+            }
+
+            // 2. Silently refresh stale attendance snapshot after warm finishes.
+            let attData = null;
             if (shouldRefreshAtt) {
-                fetch('/attendance/api/background-refresh', {
-                    method: 'POST',
-                    headers,
-                    body: '{}',
-                    priority: 'low',
-                })
-                    .then(res => (res.ok ? res.json() : null))
-                    .then(data => {
-                        if (data && data.success) {
-                            try { sessionStorage.setItem(ATT_KEY, String(Date.now())); } catch (e) {}
-                        }
-                    })
-                    .catch(() => {});
+                showPill('fas fa-spinner fa-spin', 'Updating...');
+                try {
+                    const res = await fetch('/attendance/api/background-refresh', {
+                        method: 'POST',
+                        headers,
+                        body: '{}',
+                        priority: 'low',
+                    });
+                    attData = res.ok ? await res.json() : null;
+                    if (attData && attData.success && !attData.in_progress) {
+                        try { sessionStorage.setItem(ATT_KEY, String(Date.now())); } catch (e) {}
+                    }
+                } catch (e) {}
+            }
+
+            if (attData && attData.refreshed && attData.changed) {
+                showPill(
+                    'fas fa-check-circle',
+                    'New attendance &middot; <a href="' + window.location.pathname + '" style="color: var(--primary-color); text-decoration: underline;">Reload</a>'
+                );
+            } else if (attData && attData.refreshed) {
+                showPill('fas fa-check-circle', 'Updated just now', 4000);
+            } else {
+                hidePill();
             }
         };
 
         if ('scheduler' in window && 'postTask' in window.scheduler) {
-            window.scheduler.postTask(runBackgroundTasks, { priority: 'background', delay: 1200 }).catch(() => {});
+            window.scheduler.postTask(runBackgroundTasks, { priority: 'background', delay: 800 }).catch(() => {});
         } else {
-            setTimeout(runBackgroundTasks, 1200);
+            setTimeout(runBackgroundTasks, 800);
         }
     })();
     {% endif %}

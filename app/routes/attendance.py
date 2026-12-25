@@ -707,6 +707,10 @@ def _attendance_fingerprint(attendance_data: dict) -> dict:
     }
 
 
+_bg_refresh_inflight = set()
+_bg_refresh_inflight_lock = __import__('threading').Lock()
+
+
 @attendance_bp.route('/attendance/api/background-refresh', methods=['POST'])
 @login_required
 @limiter.limit("6 per minute")
@@ -714,9 +718,12 @@ def background_refresh_attendance():
     """Silently refresh stale attendance snapshot after initial snapshot paint.
 
     Returns immediately without hitting CMS if the cached snapshot is younger than
-    ATTENDANCE_BG_REFRESH_MINUTES (default 30 min). When stale, scrapes fresh attendance
-    atomically and tells the client whether any course counts changed.
+    ATTENDANCE_BG_REFRESH_MINUTES (default 30 min) or a refresh is already in flight.
+    Acquires the shared per-account CMS/LMS lock before scraping so background
+    attendance refresh and LMS session warming never log into CMS concurrently.
     """
+    account_id = None
+    claimed_inflight = False
     try:
         active_account = current_user.get_active_account()
         if not active_account:
@@ -744,12 +751,42 @@ def background_refresh_attendance():
                 'age_seconds': int(age_seconds),
             })
 
+        with _bg_refresh_inflight_lock:
+            if account_id in _bg_refresh_inflight:
+                return jsonify({
+                    'success': True,
+                    'refreshed': False,
+                    'in_progress': True,
+                    'changed': False,
+                })
+            _bg_refresh_inflight.add(account_id)
+            claimed_inflight = True
+
         prev_fp = _attendance_fingerprint(prev_snapshot)
 
-        with scraper_trace('attendance_bg_refresh', account_id=account_id, route='/attendance/api/background-refresh') as trace:
-            trace.set_fields(prev_age_seconds=int(age_seconds) if age_seconds != float('inf') else None)
-            scraper = scraper_manager.get_scraper(active_account)
-            fresh_data = scraper.scrape_attendance(active_account.cms_username)
+        from app.services.lms_scraper_service import LMSScraperService
+        account_cms_lock = LMSScraperService._get_account_lock(account_id)
+
+        with account_cms_lock:
+            # Re-check freshness after waiting on any concurrent CMS/LMS login
+            if not force:
+                refreshed_unified = data_manager.get_unified_dashboard(account_id) or {}
+                refreshed_snap = refreshed_unified.get('attendance_snapshot') or {}
+                refreshed_lu = refreshed_snap.get('last_updated') or refreshed_unified.get('last_updated')
+                refreshed_age = _parse_snapshot_age_seconds(refreshed_lu)
+                if refreshed_snap.get('courses') and refreshed_age < threshold_seconds:
+                    return jsonify({
+                        'success': True,
+                        'refreshed': False,
+                        'fresh': True,
+                        'changed': False,
+                        'age_seconds': int(refreshed_age),
+                    })
+
+            with scraper_trace('attendance_bg_refresh', account_id=account_id, route='/attendance/api/background-refresh') as trace:
+                trace.set_fields(prev_age_seconds=int(age_seconds) if age_seconds != float('inf') else None)
+                scraper = scraper_manager.get_scraper(active_account)
+                fresh_data = scraper.scrape_attendance(active_account.cms_username)
 
         if not fresh_data or 'courses' not in fresh_data or fresh_data.get('error'):
             return jsonify({'success': False, 'refreshed': False, 'error': 'CMS refresh unavailable'}), 200
@@ -775,3 +812,7 @@ def background_refresh_attendance():
     except Exception as e:
         logger.warning(f"Background attendance refresh error: {e}")
         return jsonify({'success': False, 'refreshed': False, 'error': str(e)}), 200
+    finally:
+        if claimed_inflight and account_id:
+            with _bg_refresh_inflight_lock:
+                _bg_refresh_inflight.discard(account_id)

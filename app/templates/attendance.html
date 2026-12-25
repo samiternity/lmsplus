@@ -2136,7 +2136,7 @@ document.addEventListener('DOMContentLoaded', function() {
         setInterval(updateAgeDisplay, 30000);
     }
 
-    // Low-priority background snapshot refresh & LMS session warming after initial paint
+    // Low-priority sequential background snapshot refresh & LMS session warming after initial paint
     (function scheduleAttendanceBackgroundTasks() {
         const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content');
         const headers = { 'Content-Type': 'application/json' };
@@ -2147,35 +2147,14 @@ document.addEventListener('DOMContentLoaded', function() {
         const WARM_KEY = 'unitrack_lms_warm_ts';
         const WARM_TTL_MS = 15 * 60 * 1000;
 
-        const runBackgroundWork = () => {
+        const ageIconEl = document.getElementById('attendanceAgeIcon');
+
+        const runBackgroundWork = async () => {
             let shouldRefreshAtt = true;
             try {
                 const lastAtt = parseInt(sessionStorage.getItem(ATT_KEY) || '0', 10);
                 if (lastAtt && (Date.now() - lastAtt) < ATT_TTL_MS) shouldRefreshAtt = false;
             } catch (e) {}
-
-            if (shouldRefreshAtt) {
-                fetch('/attendance/api/background-refresh', {
-                    method: 'POST',
-                    headers,
-                    body: '{}',
-                    priority: 'low',
-                })
-                    .then(res => (res.ok ? res.json() : null))
-                    .then(data => {
-                        if (!data || !data.success) return;
-                        try { sessionStorage.setItem(ATT_KEY, String(Date.now())); } catch (e) {}
-                        if (data.refreshed && data.changed) {
-                            const ageEl = document.getElementById('attendanceAgeText');
-                            if (ageEl) {
-                                ageEl.innerHTML = 'New attendance available &middot; <a href="' + window.location.pathname + '" style="color: var(--primary-color); text-decoration: underline;">Reload</a>';
-                            }
-                        } else if (data.refreshed && ageTextElement) {
-                            ageTextElement.textContent = 'Refreshed just now';
-                        }
-                    })
-                    .catch(() => {});
-            }
 
             let shouldWarmLms = true;
             try {
@@ -2183,27 +2162,68 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (lastWarm && (Date.now() - lastWarm) < WARM_TTL_MS) shouldWarmLms = false;
             } catch (e) {}
 
-            if (shouldWarmLms) {
-                fetch('/lms/api/session/warm', {
-                    method: 'POST',
-                    headers,
-                    body: '{}',
-                    priority: 'low',
-                })
-                    .then(res => (res.ok ? res.json() : null))
-                    .then(data => {
-                        if (data && data.success) {
-                            try { sessionStorage.setItem(WARM_KEY, String(Date.now())); } catch (e) {}
+            // 1. Refresh stale attendance first, showing a subtle "Updating..." state while in-flight
+            if (shouldRefreshAtt) {
+                const prevText = ageTextElement ? ageTextElement.textContent : '';
+                const prevIconClass = ageIconEl ? ageIconEl.className : 'far fa-clock';
+                if (ageTextElement) ageTextElement.textContent = 'Updating...';
+                if (ageIconEl) ageIconEl.className = 'fas fa-spinner fa-spin';
+
+                try {
+                    const res = await fetch('/attendance/api/background-refresh', {
+                        method: 'POST',
+                        headers,
+                        body: '{}',
+                        priority: 'low',
+                    });
+                    const data = res.ok ? await res.json() : null;
+                    if (data && data.success) {
+                        if (!data.in_progress) {
+                            try { sessionStorage.setItem(ATT_KEY, String(Date.now())); } catch (e) {}
                         }
-                    })
-                    .catch(() => {});
+                        if (data.refreshed && data.changed) {
+                            if (ageIconEl) ageIconEl.className = 'fas fa-check-circle';
+                            if (ageTextElement) {
+                                ageTextElement.innerHTML = 'New attendance available &middot; <a href="' + window.location.pathname + '" style="color: var(--primary-color); text-decoration: underline;">Reload</a>';
+                            }
+                        } else if (data.refreshed) {
+                            if (ageIconEl) ageIconEl.className = 'fas fa-check-circle';
+                            if (ageTextElement) ageTextElement.textContent = 'Updated just now';
+                        } else {
+                            if (ageIconEl) ageIconEl.className = prevIconClass;
+                            if (ageTextElement) ageTextElement.textContent = prevText;
+                        }
+                    } else {
+                        if (ageIconEl) ageIconEl.className = prevIconClass;
+                        if (ageTextElement) ageTextElement.textContent = prevText;
+                    }
+                } catch (e) {
+                    if (ageIconEl) ageIconEl.className = prevIconClass;
+                    if (ageTextElement) ageTextElement.textContent = prevText;
+                }
+            }
+
+            // 2. Warm LMS session sequentially after attendance refresh finishes (never overlap CMS logins)
+            if (shouldWarmLms) {
+                try {
+                    const res = await fetch('/lms/api/session/warm', {
+                        method: 'POST',
+                        headers,
+                        body: '{}',
+                        priority: 'low',
+                    });
+                    const data = res.ok ? await res.json() : null;
+                    if (data && data.success) {
+                        try { sessionStorage.setItem(WARM_KEY, String(Date.now())); } catch (e) {}
+                    }
+                } catch (e) {}
             }
         };
 
         if ('scheduler' in window && 'postTask' in window.scheduler) {
-            window.scheduler.postTask(runBackgroundWork, { priority: 'background', delay: 1000 }).catch(() => {});
+            window.scheduler.postTask(runBackgroundWork, { priority: 'background', delay: 800 }).catch(() => {});
         } else {
-            setTimeout(runBackgroundWork, 1000);
+            setTimeout(runBackgroundWork, 800);
         }
     })();
 });

@@ -69,6 +69,10 @@ def create_app():
     log_level = logging.WARNING if is_production else logging.DEBUG
     logging.basicConfig(level=log_level, format='%(asctime)s [%(levelname)s] %(name)s: %(message)s')
     
+    # Always silence noisy HTTP/2 and transport libraries (prevents HPACK byte-level DEBUG spam)
+    for noisy_logger in ('hpack', 'httpcore', 'httpx'):
+        logging.getLogger(noisy_logger).setLevel(logging.WARNING)
+
     # Always silence noisy third-party libraries in production
     if is_production:
         logging.getLogger('urllib3').setLevel(logging.WARNING)

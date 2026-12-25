@@ -462,6 +462,9 @@ class LMSScraperService:
                                 set_trace_fields(session_source='atomic_lms_gateway')
                                 atomic_gateway_success = True
                                 break
+                        else:
+                            log_warning(f"Atomic LMS gateway ({tier_name}) returned HTTP {macro_res.status_code} for account {account_id}",
+                                        account_id=account_id, operation="create_session")
                     except CMSSurveyRequiredError:
                         raise
                     except Exception as tier_err:
@@ -506,14 +509,12 @@ class LMSScraperService:
                                     delay = base_delay * (2 ** cms_attempt)
                                     log_warning(f"CMS login attempt {cms_attempt + 1} failed, retrying in {delay}s",
                                                account_id=account_id, operation="create_session")
-                                    import time
                                     time.sleep(delay)
                         except Exception as e:
                             if cms_attempt < self.max_retries - 1:
                                 delay = base_delay * (2 ** cms_attempt)
                                 log_warning(f"CMS login attempt {cms_attempt + 1} error: {e}, retrying in {delay}s",
                                            account_id=account_id, operation="create_session")
-                                import time
                                 time.sleep(delay)
                             else:
                                 raise
@@ -538,14 +539,12 @@ class LMSScraperService:
                                 delay = base_delay * (2 ** gateway_attempt)
                                 log_warning(f"Gateway access attempt {gateway_attempt + 1} failed, retrying in {delay}s",
                                            account_id=account_id, operation="create_session")
-                                import time
                                 time.sleep(delay)
                     except Exception as e:
                         if gateway_attempt < self.max_retries - 1:
                             delay = base_delay * (2 ** gateway_attempt)
                             log_warning(f"Gateway access attempt {gateway_attempt + 1} error: {e}, retrying in {delay}s",
                                        account_id=account_id, operation="create_session")
-                            import time
                             time.sleep(delay)
                         else:
                             raise
@@ -571,7 +570,6 @@ class LMSScraperService:
                 delay = base_delay * (2 ** retry_count)
                 log_warning(f"Session creation attempt {retry_count + 1} failed for account {account_id}: {e}, retrying in {delay}s",
                            account_id=account_id, operation="create_session", retry_count=retry_count, exc_info=True)
-                import time
                 time.sleep(delay)
                 return self._create_authenticated_session(account_id, retry_count + 1)
             else:
@@ -1428,7 +1426,6 @@ class LMSScraperService:
                 delay = base_delay * (2 ** attempt)
                 log_debug(f"Waiting {delay}s before retry",
                          account_id=account_id, operation="make_request", delay=delay)
-                import time
                 time.sleep(delay)
         
         # All retries failed
