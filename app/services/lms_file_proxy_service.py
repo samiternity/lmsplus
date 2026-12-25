@@ -83,8 +83,8 @@ class LMSFileProxyService:
             scraper = LMSScraperService()
             
             try:
-                session = scraper._create_authenticated_session(account_id)
-                logger.info(f"Successfully created authenticated session for file operations: {account_id}")
+                session = scraper._get_or_create_session(account_id)
+                logger.info(f"Successfully obtained authenticated session for file operations: {account_id}")
                 return session
             except LMSNetworkError as e:
                 logger.error(f"Network error during authentication for file operations: {e}")

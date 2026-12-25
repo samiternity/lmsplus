@@ -824,20 +824,10 @@
         };
 
         // CMS Survey Checker for LMS pages
+        // Mandatory CMS surveys are now detected natively by LMS gateway/scraper responses
+        // (survey_required: true -> window.showSurveyModal()), avoiding a competing 5-7s
+        // legacy CMS login on every /lms/* navigation.
         document.addEventListener('DOMContentLoaded', function() {
-            // Only run on LMS pages, excluding setup routes
-            if (window.location.pathname.startsWith('/lms') && !window.location.pathname.includes('/setup')) {
-                // Check for surveys silently
-                fetch('/lms/api/cms/check-surveys')
-                    .then(response => response.json())
-                    .then(data => {
-                        if (data.success && data.has_surveys) {
-                            window._pendingSurveys = data.surveys || [];
-                            window.showSurveyModal();
-                        }
-                    })
-                    .catch(err => console.error('Error checking surveys:', err));
-            }
 
             const autoFillBtn = document.getElementById('autoFillSurveysBtn');
             if (autoFillBtn) {

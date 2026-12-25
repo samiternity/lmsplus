@@ -1,10 +1,17 @@
 # app/utils/enhanced_scraper.py
 import os
 import sys
+import time
 import requests
 from app.utils.proxy_transport import macro_endpoints, proxy_request
-from app.cms_scraper import BahriaCMSScraper
+from app.cms_scraper import BahriaCMSScraper, _make_soup
 from app.utils.data_manager import data_manager
+from app.utils.lms_logger import (
+    record_trace_phase,
+    record_trace_count,
+    record_trace_edge,
+    parse_edge_timing_headers,
+)
 from app.models.account import CMSAccount
 import threading
 from contextlib import contextmanager
@@ -32,8 +39,15 @@ class EnhancedCMSScraper(BahriaCMSScraper):
         from app.utils.proxy_manager import get_proxy_manager
         self.session.worker_url = get_proxy_manager().get_worker(self.account_id)
         
-        # Load existing session cookies for this account if available
-        self.load_session(self.account.cms_username)
+        # Defer loading persisted session cookies until a non-atomic CMS flow needs them.
+        # Atomic edge macros authenticate fresh on the edge worker, so skipping eager
+        # Firestore session reads in __init__ saves 1-2 Firestore reads per atomic call.
+        self._session_loaded = False
+
+    def _ensure_session_loaded(self):
+        if not self._session_loaded:
+            self._session_loaded = True
+            self.load_session(self.account.cms_username)
     
     def save_session(self, username=None):
         """Save session cookies for the account"""
@@ -151,9 +165,16 @@ class EnhancedCMSScraper(BahriaCMSScraper):
         endpoints = macro_endpoints(20, 25)
 
         for tier_name, macro_url, timeout in endpoints:
+            start_t = time.perf_counter()
             try:
                 logger.info(f"[{self.account_id}] Requesting atomic {action} via {tier_name} macro: {macro_url}")
                 resp = proxy_request(self.session.post, macro_url, json=payload, timeout=timeout)
+                elapsed_ms = (time.perf_counter() - start_t) * 1000
+                record_trace_phase('worker_ms', elapsed_ms)
+                record_trace_count('http_calls', 1)
+                edge_colo, edge_timing = parse_edge_timing_headers(getattr(resp, 'headers', None))
+                if edge_timing or edge_colo:
+                    record_trace_edge(provider=tier_name, colo=edge_colo, timing=edge_timing, duration_ms=elapsed_ms)
                 
                 if resp.status_code == 401:
                     try:
@@ -177,7 +198,7 @@ class EnhancedCMSScraper(BahriaCMSScraper):
                     
                     self.save_session(username)
                     logger.info(f"[{self.account_id}] Atomic {action} scrape successful via {tier_name}")
-                    return BeautifulSoup(resp.text, 'html.parser')
+                    return _make_soup(resp.text)
                 else:
                     logger.warning(f"[{self.account_id}] {tier_name} {action} returned {resp.status_code}: {resp.text[:200]}")
             except Exception as e:
@@ -246,9 +267,16 @@ class EnhancedCMSScraper(BahriaCMSScraper):
         cms_down_detected = False
 
         for tier_name, macro_url, timeout in endpoints:
+            start_t = time.perf_counter()
             try:
                 logger.info(f"[{self.account_id}] Requesting atomic full_sync via {tier_name}: {macro_url}")
                 resp = proxy_request(self.session.post, macro_url, json=payload, timeout=timeout)
+                elapsed_ms = (time.perf_counter() - start_t) * 1000
+                record_trace_phase('worker_ms', elapsed_ms)
+                record_trace_count('http_calls', 1)
+                edge_colo, edge_timing = parse_edge_timing_headers(getattr(resp, 'headers', None))
+                if edge_timing or edge_colo:
+                    record_trace_edge(provider=tier_name, colo=edge_colo, timing=edge_timing, duration_ms=elapsed_ms)
 
                 if resp.status_code == 401:
                     err_code = None
@@ -536,9 +564,16 @@ class EnhancedCMSScraper(BahriaCMSScraper):
         import re
         for tier_name, macro_url, timeout in endpoints:
             for attempt in range(2):
+                start_t = time.perf_counter()
                 try:
                     logger.info(f"[{self.account_id}] Requesting atomic attendance_summary for {course_code} via {tier_name}: {macro_url}")
-                    resp = proxy_request(self.session.post, macro_url, json=payload, timeout=timeout, headers={"Connection": "close"})
+                    resp = proxy_request(self.session.post, macro_url, json=payload, timeout=timeout)
+                    elapsed_ms = (time.perf_counter() - start_t) * 1000
+                    record_trace_phase('worker_ms', elapsed_ms)
+                    record_trace_count('http_calls', 1)
+                    edge_colo, edge_timing = parse_edge_timing_headers(getattr(resp, 'headers', None))
+                    if edge_timing or edge_colo:
+                        record_trace_edge(provider=tier_name, colo=edge_colo, timing=edge_timing, duration_ms=elapsed_ms)
 
                     if resp.status_code == 401:
                         try:
@@ -569,7 +604,7 @@ class EnhancedCMSScraper(BahriaCMSScraper):
 
                         self.save_session(username)
                         logger.info(f"[{self.account_id}] Atomic attendance_summary successful via {tier_name}")
-                        soup = BeautifulSoup(resp.text, 'html.parser')
+                        soup = _make_soup(resp.text)
                         parsed = self.parse_attendance_summary(soup)
                         if parsed is not None and parsed not in ["STALE_TOKEN", "EXPIRED"]:
                             return parsed
@@ -709,8 +744,7 @@ class EnhancedCMSScraper(BahriaCMSScraper):
                 print("Profile page returned login page even after re-login")
                 return None
             
-            from bs4 import BeautifulSoup
-            soup = BeautifulSoup(response.text, 'html.parser')
+            soup = _make_soup(response.text)
             profile_data = self.parse_profile(soup)
             
             if profile_data:
@@ -1211,7 +1245,7 @@ class MultiAccountScraperManager:
             prof_html = html_map.get('profile')
             if prof_html:
                 try:
-                    soup = BeautifulSoup(prof_html, 'html.parser')
+                    soup = _make_soup(prof_html)
                     profile_data = scraper.parse_profile(soup)
                     if profile_data:
                         scraper.save_data(account.cms_username, 'profile', profile_data)
@@ -1259,7 +1293,7 @@ class MultiAccountScraperManager:
             tt_html = html_map.get('timetable')
             if tt_html:
                 try:
-                    soup = BeautifulSoup(tt_html, 'html.parser')
+                    soup = _make_soup(tt_html)
                     tt_data = scraper.parse_timetable(soup)
                     if tt_data:
                         scraper.save_data(account.cms_username, 'timetable', tt_data)
@@ -1290,7 +1324,7 @@ class MultiAccountScraperManager:
             att_html = html_map.get('attendance')
             if att_html:
                 try:
-                    soup = BeautifulSoup(att_html, 'html.parser')
+                    soup = _make_soup(att_html)
                     att_data = scraper.parse_attendance(soup)
                     if att_data:
                         scraper.save_data(account.cms_username, 'attendance', att_data)
@@ -1334,7 +1368,7 @@ class MultiAccountScraperManager:
                 cs_html = html_map.get('community_service')
                 if cs_html:
                     try:
-                        soup = BeautifulSoup(cs_html, 'html.parser')
+                        soup = _make_soup(cs_html)
                         cs_data = scraper.parse_community_service(soup)
                         if cs_data:
                             scraper.save_data(account.cms_username, 'community_service', cs_data)
@@ -1365,7 +1399,7 @@ class MultiAccountScraperManager:
             gpa_html = html_map.get('gpa')
             if gpa_html:
                 try:
-                    soup = BeautifulSoup(gpa_html, 'html.parser')
+                    soup = _make_soup(gpa_html)
                     gpa_data = scraper.parse_gpa_data(soup)
                     if gpa_data:
                         scraper.save_data(account.cms_username, 'gpa', gpa_data)

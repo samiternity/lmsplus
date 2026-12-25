@@ -954,13 +954,25 @@
                     }
 
                     setStep(3); // finalizing
-                    setTimeout(() => {
-                        document.getElementById('initialLoadingState').style.display = 'none';
-                        document.getElementById('mainContent').style.display = 'block';
-                        if (semesterSelect.value) {
-                            semesterSelect.dispatchEvent(new Event('change'));
+                    document.getElementById('initialLoadingState').style.display = 'none';
+                    document.getElementById('mainContent').style.display = 'block';
+
+                    const courseSelect = document.getElementById('courseSelect');
+                    if (data.courses && data.courses.length > 0 && courseSelect) {
+                        courseSelect.innerHTML = '<option value="" disabled hidden selected>Select a course...</option>';
+                        data.courses.forEach((course) => {
+                            const option = document.createElement('option');
+                            option.value = course.code;
+                            option.textContent = course.name;
+                            courseSelect.appendChild(option);
+                        });
+                        if (courseSelect.tomselect) {
+                            courseSelect.tomselect.sync();
+                            courseSelect.tomselect.setValue('');
                         }
-                    }, 400);
+                    } else if (semesterSelect.value) {
+                        semesterSelect.dispatchEvent(new Event('change'));
+                    }
                 } else {
                     stopSimulatedProgress();
                     if (data.survey_required || data.error === 'CMS_SURVEY_REQUIRED') {

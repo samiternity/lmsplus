@@ -212,10 +212,48 @@ async function fetchUpstream(input, init, lmsOnly = false) {
   return new Response(response.body, {status: response.status, statusText: response.statusText, headers});
 }
 
+function buildEdgeTimingHeaders(timing, colo = null) {
+  const clean = {};
+  const serverParts = [];
+  if (colo) clean.colo = colo;
+  for (const [k, v] of Object.entries(timing || {})) {
+    if (v === undefined || v === null) continue;
+    clean[k] = typeof v === 'number' ? Math.round(v) : v;
+    if (k.endsWith('_ms') && typeof v === 'number' && v >= 0) {
+      serverParts.push(`${k.slice(0, -3)};dur=${Math.round(v)}`);
+    }
+  }
+  const headers = {
+    "X-Edge-Timing": JSON.stringify(clean),
+    "Access-Control-Expose-Headers": "Server-Timing, X-Edge-Timing, X-Edge-Colo, X-Final-Url",
+  };
+  if (colo) headers["X-Edge-Colo"] = colo;
+  if (serverParts.length > 0) headers["Server-Timing"] = serverParts.join(', ');
+  return headers;
+}
+
+function hasPhpSessionCookie(cookieMap) {
+  for (const [k, v] of cookieMap.entries()) {
+    if (k.toLowerCase() === 'phpsessid' && v) return true;
+  }
+  return false;
+}
+
+function isLmsDashboardLanding(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    if (u.origin !== LMS_ORIGIN) return false;
+    const p = u.pathname.toLowerCase();
+    return !p.includes('auth.php') && !p.includes('login') && !p.includes('survey') && !p.includes('qualityassurance');
+  } catch {
+    return false;
+  }
+}
+
 async function getViewState(forceFresh = false) {
   const now = Date.now();
   if (!forceFresh && cachedViewState && (now - cachedViewState.timestamp < VIEWSTATE_TTL_MS)) {
-    return cachedViewState;
+    return { ...cachedViewState, fromCache: true };
   }
 
   const options = {
@@ -226,6 +264,7 @@ async function getViewState(forceFresh = false) {
   };
   let loginUrl = new URL('/Logins/Student/Login.aspx', CMS_ORIGIN);
   let res = await fetchUpstream(loginUrl.href, options);
+  let vsHops = 1;
   for (let hop = 0; [301, 302, 303, 307, 308].includes(res.status); hop++) {
     const location = res.headers.get('Location');
     if (!location) break;
@@ -233,6 +272,7 @@ async function getViewState(forceFresh = false) {
     if (hop >= 20) throw new Error('Too many CMS login redirects.');
     loginUrl = checkUpstreamUrl(location, false, loginUrl);
     res = await fetchUpstream(loginUrl.href, options);
+    vsHops++;
   }
   if (res.status >= 500) {
     const err = new Error(`CMS server is currently down (HTTP ${res.status})`);
@@ -264,7 +304,7 @@ async function getViewState(forceFresh = false) {
     initialCookies,
     timestamp: now
   };
-  return cachedViewState;
+  return { ...cachedViewState, fromCache: false, hops: vsHops };
 }
 
 function updateCookieMap(cookieMap, response, allSetCookies) {
@@ -286,12 +326,25 @@ function buildCookieHeader(cookieMap) {
 }
 
 // ── MACRO HANDLER ─────────────────────────────────────────────────────────
-async function handleMacroRequest(payload) {
+async function handleMacroRequest(payload, edgeColo = null) {
+  const macroStart = Date.now();
+  const timing = {
+    hops: 0,
+    viewstate_ms: 0,
+    login_ms: 0,
+    gateway_ms: 0,
+    target_ms: 0,
+    viewstate_cached: false,
+    skipped_dashboard: false,
+  };
   const action = payload.action;
   const username = payload.username;
   const password = payload.password;
   const instituteId = String(payload.institute_id || (username && String(username).trim().startsWith("05-") ? "5" : "2"));
   const isIpp = instituteId === "5" || (username && String(username).trim().startsWith("05-"));
+  const jitterMs = payload.jitter_ms !== undefined && Number.isFinite(Number(payload.jitter_ms))
+    ? Math.max(0, Math.min(500, Number(payload.jitter_ms)))
+    : null;
 
   if (!action || !username || !password) {
     return new Response(JSON.stringify({ error: "Missing action, username, or password" }), {
@@ -300,16 +353,29 @@ async function handleMacroRequest(payload) {
     });
   }
 
+  // Validate lms_fetch target URL upfront before touching upstream CMS/LMS.
+  let checkedLmsFetchTarget = null;
+  if (action === "lms_fetch") {
+    if (!payload.target_url || typeof payload.target_url !== "string") {
+      return new Response(JSON.stringify({ error: "Missing target_url for lms_fetch" }), {
+        status: 400,
+        headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" }
+      });
+    }
+    checkedLmsFetchTarget = checkUpstreamUrl(payload.target_url, true).href;
+  }
+
   const cookieMap = new Map();
   const allSetCookies = [];
   const debugLogs = [];
 
   // Helper for CMS Login
-  async function attemptLogin(vs) {
+  async function attemptLogin(vs, { skipInitialCookies = false } = {}) {
+    const loginT0 = Date.now();
     cookieMap.clear();
     allSetCookies.length = 0;
 
-    if (vs.initialCookies && vs.initialCookies.length > 0) {
+    if (!skipInitialCookies && vs.initialCookies && vs.initialCookies.length > 0) {
       allSetCookies.push(...vs.initialCookies);
       vs.initialCookies.forEach(c => {
         const [keyVal] = c.split(';');
@@ -347,6 +413,7 @@ async function handleMacroRequest(payload) {
       body: params.toString(),
       redirect: "manual"
     });
+    timing.hops++;
 
     updateCookieMap(cookieMap, loginRes, allSetCookies);
     debugLogs.push(`POST Login status: ${loginRes.status}`);
@@ -373,12 +440,15 @@ async function handleMacroRequest(payload) {
         },
         redirect: "manual"
       });
+      timing.hops++;
       updateCookieMap(cookieMap, loginRes, allSetCookies);
       hops++;
     }
 
+    timing.login_ms += Date.now() - loginT0;
     const isLogin = curUrl.toLowerCase().includes("login.aspx");
     if (!isLogin && loginRes.status === 200) {
+      await loginRes.body?.cancel().catch(() => {});
       return { success: true, finalUrl: curUrl };
     }
 
@@ -415,15 +485,25 @@ async function handleMacroRequest(payload) {
     };
   }
 
-  // 1. Get ViewState & perform login (always force fresh for login)
-  let vs = await getViewState(true);
-  let loginResult = await attemptLogin(vs);
+  // 1. Get ViewState & perform login (fresh by default; opt-in cached ViewState skips initialCookies)
+  const useCachedVs = payload.use_cached_viewstate === true;
+  const vsT0 = Date.now();
+  let vs = await getViewState(!useCachedVs);
+  timing.viewstate_ms += Date.now() - vsT0;
+  timing.viewstate_cached = Boolean(vs.fromCache);
+  if (!vs.fromCache) timing.hops += vs.hops || 1;
+
+  let loginResult = await attemptLogin(vs, { skipInitialCookies: Boolean(vs.fromCache) });
 
   // If login failed due to session drop (not a verified bad password), retry once with fresh ViewState
   if (!loginResult.success && !loginResult.isRealBadPassword) {
     debugLogs.push("CMS dropped session during login, retrying once with fresh ViewState...");
+    const vsRetryT0 = Date.now();
     vs = await getViewState(true);
-    loginResult = await attemptLogin(vs);
+    timing.viewstate_ms += Date.now() - vsRetryT0;
+    timing.viewstate_cached = false;
+    timing.hops += vs.hops || 1;
+    loginResult = await attemptLogin(vs, { skipInitialCookies: false });
   }
 
   if (!loginResult.success) {
@@ -452,6 +532,7 @@ async function handleMacroRequest(payload) {
 
   // Helper for sequential page fetches with session-loss check
   async function fetchPage(targetUrl, refererUrl) {
+    const pageT0 = Date.now();
     let curUrl = targetUrl;
     let curReferer = refererUrl;
     let res = await fetchUpstream(curUrl, {
@@ -463,11 +544,13 @@ async function handleMacroRequest(payload) {
       },
       redirect: "manual"
     });
+    timing.hops++;
     updateCookieMap(cookieMap, res, allSetCookies);
     let hops = 0;
     while (res.status >= 300 && res.status < 400 && hops < 5) {
       const loc = res.headers.get("Location");
       if (!loc) break;
+      await res.body?.cancel().catch(() => {});
       const nextUrl = new URL(loc, curUrl).toString();
       curReferer = curUrl;
       curUrl = nextUrl;
@@ -480,14 +563,17 @@ async function handleMacroRequest(payload) {
         },
         redirect: "manual"
       });
+      timing.hops++;
       updateCookieMap(cookieMap, res, allSetCookies);
       hops++;
     }
 
     if (curUrl.toLowerCase().includes("login.aspx")) {
+      timing.target_ms += Date.now() - pageT0;
       return { html: null, finalUrl: curUrl, status: res.status, error: "SESSION_LOST" };
     }
     const text = await res.text();
+    timing.target_ms += Date.now() - pageT0;
     if (text.includes("tbEnrollment")) {
       return { html: null, finalUrl: curUrl, status: res.status, error: "SESSION_LOST" };
     }
@@ -515,7 +601,7 @@ async function handleMacroRequest(payload) {
       });
     }
     htmlData.profile = profRes.html;
-    await sleep(250);
+    if ((jitterMs ?? 250) > 0) await sleep(jitterMs ?? 250);
 
     // 2. Timetable
     debugLogs.push("Fetching timetable...");
@@ -527,7 +613,7 @@ async function handleMacroRequest(payload) {
       });
     }
     htmlData.timetable = ttRes.html;
-    await sleep(250);
+    if ((jitterMs ?? 250) > 0) await sleep(jitterMs ?? 250);
 
     // 3. Attendance
     debugLogs.push("Fetching attendance...");
@@ -539,7 +625,7 @@ async function handleMacroRequest(payload) {
       });
     }
     htmlData.attendance = attRes.html;
-    await sleep(250);
+    if ((jitterMs ?? 250) > 0) await sleep(jitterMs ?? 250);
 
     // 4. Community Services
     let cspRes = null;
@@ -556,7 +642,7 @@ async function handleMacroRequest(payload) {
         });
       }
       htmlData.community_service = cspRes.html;
-      await sleep(250);
+      if ((jitterMs ?? 250) > 0) await sleep(jitterMs ?? 250);
     }
 
     // 5. GPA / Exam Result
@@ -570,6 +656,7 @@ async function handleMacroRequest(payload) {
       });
     }
     htmlData.gpa = gpaRes.html;
+    timing.total_ms = Date.now() - macroStart;
 
     return new Response(JSON.stringify({
       success: true,
@@ -581,7 +668,8 @@ async function handleMacroRequest(payload) {
       headers: {
         "Content-Type": "application/json",
         "Access-Control-Allow-Origin": "*",
-        "X-Proxy-Set-Cookie": allSetCookies.join("|||")
+        "X-Proxy-Set-Cookie": allSetCookies.join("|||"),
+        ...buildEdgeTimingHeaders(timing, edgeColo),
       }
     });
 
@@ -599,6 +687,7 @@ async function handleMacroRequest(payload) {
         headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" }
       });
     }
+    timing.total_ms = Date.now() - macroStart;
 
     return new Response(attRes.html, {
       status: 200,
@@ -606,6 +695,7 @@ async function handleMacroRequest(payload) {
         "Content-Type": "text/html; charset=utf-8",
         "Access-Control-Allow-Origin": "*",
         "X-Proxy-Set-Cookie": allSetCookies.join("|||"),
+        ...buildEdgeTimingHeaders(timing, edgeColo),
       }
     });
 
@@ -624,12 +714,14 @@ async function handleMacroRequest(payload) {
       });
     }
 
+    timing.total_ms = Date.now() - macroStart;
     return new Response(ttRes.html, {
       status: 200,
       headers: {
         "Content-Type": "text/html; charset=utf-8",
         "Access-Control-Allow-Origin": "*",
         "X-Proxy-Set-Cookie": allSetCookies.join("|||"),
+        ...buildEdgeTimingHeaders(timing, edgeColo),
       }
     });
 
@@ -663,12 +755,14 @@ async function handleMacroRequest(payload) {
       });
     }
 
+    timing.total_ms = Date.now() - macroStart;
     return new Response(cspRes.html, {
       status: 200,
       headers: {
         "Content-Type": "text/html; charset=utf-8",
         "Access-Control-Allow-Origin": "*",
         "X-Proxy-Set-Cookie": allSetCookies.join("|||"),
+        ...buildEdgeTimingHeaders(timing, edgeColo),
       }
     });
 
@@ -687,12 +781,14 @@ async function handleMacroRequest(payload) {
       });
     }
 
+    timing.total_ms = Date.now() - macroStart;
     return new Response(gpaRes.html, {
       status: 200,
       headers: {
         "Content-Type": "text/html; charset=utf-8",
         "Access-Control-Allow-Origin": "*",
         "X-Proxy-Set-Cookie": allSetCookies.join("|||"),
+        ...buildEdgeTimingHeaders(timing, edgeColo),
       }
     });
 
@@ -711,12 +807,14 @@ async function handleMacroRequest(payload) {
       });
     }
 
+    timing.total_ms = Date.now() - macroStart;
     return new Response(profRes.html, {
       status: 200,
       headers: {
         "Content-Type": "text/html; charset=utf-8",
         "Access-Control-Allow-Origin": "*",
         "X-Proxy-Set-Cookie": allSetCookies.join("|||"),
+        ...buildEdgeTimingHeaders(timing, edgeColo),
       }
     });
 
@@ -777,7 +875,7 @@ async function handleMacroRequest(payload) {
       }
     }
 
-    await sleep(200);
+    if ((jitterMs ?? 200) > 0) await sleep(jitterMs ?? 200);
     const summaryRes = await fetchPage(fullSummaryUrl, "https://cms.bahria.edu.pk/Sys/Student/ClassAttendance/StudentWiseAttendance.aspx");
     if (summaryRes.error === "SESSION_LOST" || !summaryRes.html) {
       return new Response(JSON.stringify({
@@ -801,6 +899,7 @@ async function handleMacroRequest(payload) {
         headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" }
       });
     }
+    timing.total_ms = Date.now() - macroStart;
 
     return new Response(summaryRes.html, {
       status: 200,
@@ -808,11 +907,13 @@ async function handleMacroRequest(payload) {
         "Content-Type": "text/html; charset=utf-8",
         "Access-Control-Allow-Origin": "*",
         "X-Proxy-Set-Cookie": allSetCookies.join("|||"),
+        ...buildEdgeTimingHeaders(timing, edgeColo),
       }
     });
 
-  } else if (action === "lms_gateway") {
-    debugLogs.push("Accessing GoToLMS gateway...");
+  } else if (action === "lms_gateway" || action === "lms_fetch") {
+    debugLogs.push(`Accessing GoToLMS gateway (${action})...`);
+    const gwT0 = Date.now();
     let gwUrl = "https://cms.bahria.edu.pk/Sys/Common/GoToLMS.aspx";
     let gwRes = await fetchUpstream(gwUrl, {
       method: "GET",
@@ -823,15 +924,28 @@ async function handleMacroRequest(payload) {
       },
       redirect: "manual"
     });
+    timing.hops++;
 
     updateCookieMap(cookieMap, gwRes, allSetCookies);
     let hops = 0;
+    let skippedDashboard = false;
     while (gwRes.status >= 300 && gwRes.status < 400 && hops < 10) {
       const loc = gwRes.headers.get("Location");
       if (!loc) break;
+      await gwRes.body?.cancel().catch(() => {});
       const nextUrl = new URL(loc, gwUrl).toString();
       const prevUrl = gwUrl;
       gwUrl = nextUrl;
+
+      // Once PHPSESSID is issued and we are redirecting onto the LMS dashboard/student area,
+      // skip fetching the heavy Dashboard.php HTML body when caller only needs cookies or target_url.
+      if ((action === "lms_fetch" || payload.skip_dashboard_body === true) &&
+          hasPhpSessionCookie(cookieMap) &&
+          isLmsDashboardLanding(gwUrl)) {
+        skippedDashboard = true;
+        timing.skipped_dashboard = true;
+        break;
+      }
 
       gwRes = await fetchUpstream(gwUrl, {
         method: "GET",
@@ -842,11 +956,13 @@ async function handleMacroRequest(payload) {
         },
         redirect: "manual"
       });
+      timing.hops++;
       updateCookieMap(cookieMap, gwRes, allSetCookies);
       hops++;
     }
+    timing.gateway_ms = Date.now() - gwT0;
 
-    const html = await gwRes.text();
+    const html = skippedDashboard ? "" : await gwRes.text();
     const finalUrl = gwUrl;
 
     if (finalUrl.toLowerCase().includes("login.aspx")) {
@@ -867,6 +983,7 @@ async function handleMacroRequest(payload) {
       html.includes("Complete/evaluate the surveys first");
 
     if (isSurveyBlocked) {
+      timing.total_ms = Date.now() - macroStart;
       return new Response(JSON.stringify({
         success: false,
         survey_blocked: true,
@@ -880,11 +997,69 @@ async function handleMacroRequest(payload) {
           "Access-Control-Allow-Origin": "*",
           "X-Proxy-Set-Cookie": allSetCookies.join("|||"),
           "X-Final-Url": finalUrl,
-          "X-CMS-Survey-Blocked": "true"
+          "X-CMS-Survey-Blocked": "true",
+          ...buildEdgeTimingHeaders(timing, edgeColo),
         }
       });
     }
 
+    if (action === "lms_fetch") {
+      // Immediately fetch the requested LMS page in the same edge execution using the fresh PHPSESSID.
+      const targetT0 = Date.now();
+      let targetCurUrl = checkedLmsFetchTarget;
+      let targetReferer = `${LMS_ORIGIN}/Student/`;
+      let targetRes = await fetchUpstream(targetCurUrl, {
+        method: "GET",
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Referer": targetReferer,
+          "Cookie": buildCookieHeader(cookieMap)
+        },
+        redirect: "manual"
+      }, true);
+      timing.hops++;
+      updateCookieMap(cookieMap, targetRes, allSetCookies);
+
+      let tHops = 0;
+      while (targetRes.status >= 300 && targetRes.status < 400 && tHops < 5) {
+        const loc = targetRes.headers.get("Location");
+        if (!loc) break;
+        await targetRes.body?.cancel().catch(() => {});
+        targetReferer = targetCurUrl;
+        targetCurUrl = checkUpstreamUrl(loc, true, new URL(targetCurUrl)).href;
+        targetRes = await fetchUpstream(targetCurUrl, {
+          method: "GET",
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Referer": targetReferer,
+            "Cookie": buildCookieHeader(cookieMap)
+          },
+          redirect: "manual"
+        }, true);
+        timing.hops++;
+        updateCookieMap(cookieMap, targetRes, allSetCookies);
+        tHops++;
+      }
+
+      const targetHtml = await targetRes.text();
+      timing.target_ms = Date.now() - targetT0;
+      timing.total_ms = Date.now() - macroStart;
+
+      return new Response(targetHtml, {
+        status: targetRes.status,
+        headers: {
+          "Content-Type": targetRes.headers.get("Content-Type") || "text/html; charset=utf-8",
+          "Access-Control-Allow-Origin": "*",
+          "X-Proxy-Set-Cookie": allSetCookies.join("|||"),
+          "X-Final-Url": targetCurUrl,
+          ...buildEdgeTimingHeaders(timing, edgeColo),
+        }
+      });
+    }
+
+    timing.total_ms = Date.now() - macroStart;
     return new Response(html, {
       status: 200,
       headers: {
@@ -892,6 +1067,7 @@ async function handleMacroRequest(payload) {
         "Access-Control-Allow-Origin": "*",
         "X-Proxy-Set-Cookie": allSetCookies.join("|||"),
         "X-Final-Url": finalUrl,
+        ...buildEdgeTimingHeaders(timing, edgeColo),
       }
     });
 
@@ -1157,9 +1333,11 @@ async function handleMacroRequest(payload) {
 }
 
 // ── NATIVE REDIRECT PROXY ─────────────────────────────────────────────────
-async function nativeRedirectProxy(request, initialTargetUrlStr) {
+async function nativeRedirectProxy(request, initialTargetUrlStr, edgeColo = null) {
+  const proxyStart = Date.now();
   let currentUrl = initialTargetUrlStr;
   let redirectCount = 0;
+  let upstreamHops = 0;
   const MAX_REDIRECTS = 10;
 
   const allSetCookies = [];
@@ -1195,6 +1373,7 @@ async function nativeRedirectProxy(request, initialTargetUrlStr) {
     }
 
     const response = await fetchUpstream(fetchReq);
+    upstreamHops++;
     const hopCookies = getCookiesFromHeaders(response.headers);
     if (hopCookies.length > 0) {
       allSetCookies.push(...hopCookies);
@@ -1208,20 +1387,20 @@ async function nativeRedirectProxy(request, initialTargetUrlStr) {
     if (status >= 300 && status < 400) {
       const location = response.headers.get("Location");
       if (!location) {
-        return buildFinalResponse(response, allSetCookies, currentUrl);
+        return buildFinalResponse(response, allSetCookies, currentUrl, { target_ms: Date.now() - proxyStart, hops: upstreamHops }, edgeColo);
       }
       const nextUrl = new URL(location, currentUrl).toString();
       currentUrl = nextUrl;
       redirectCount++;
     } else {
-      return buildFinalResponse(response, allSetCookies, currentUrl);
+      return buildFinalResponse(response, allSetCookies, currentUrl, { target_ms: Date.now() - proxyStart, hops: upstreamHops }, edgeColo);
     }
   }
 
   return new Response("Max redirects exceeded", {status: 502});
 }
 
-function buildFinalResponse(finalResponse, allSetCookies, finalUrl) {
+function buildFinalResponse(finalResponse, allSetCookies, finalUrl, timing = null, edgeColo = null) {
   const res = new Response(finalResponse.body, finalResponse);
   res.headers.set("Access-Control-Allow-Origin", "*");
 
@@ -1231,6 +1410,11 @@ function buildFinalResponse(finalResponse, allSetCookies, finalUrl) {
 
   res.headers.delete("X-Worker-Debug-Log");
   res.headers.set("X-Final-Url", finalUrl);
+  if (timing) {
+    for (const [k, v] of Object.entries(buildEdgeTimingHeaders(timing, edgeColo))) {
+      res.headers.set(k, v);
+    }
+  }
 
   return res;
 }
@@ -1315,6 +1499,11 @@ async function prepareLectureZip(payload, request, env) {
     if (new TextEncoder().encode(name).length > 65535) throw new Error('Lecture filename too long.');
     return {url, name, size: null};
   });
+  // Optional fast-stream mode skips upfront HEAD probing so ZIP bytes start streaming on file 1.
+  if (payload.fs === 1 && plan.files.length > 2) {
+    plan.total = null;
+    return plan;
+  }
   let cursor = 0;
   try {
     await Promise.all(Array.from({length: Math.min(3, plan.files.length)}, async () => {
@@ -1827,6 +2016,8 @@ export default {
     // 2. Assignment Upload Forwarder
     if (url.pathname === '/upload') {
       if (request.method !== 'POST') return new Response('POST required', {status: 405});
+      const uploadT0 = Date.now();
+      const uploadColo = request.cf?.colo || null;
       const token = url.searchParams.get('token');
       if (!token) return new Response("Missing token", { status: 400 });
 
@@ -1892,7 +2083,8 @@ export default {
         return new Response(JSON.stringify({ success, status: fetchRes.status, error }), {
           headers: {
             "Content-Type": "application/json",
-            "Access-Control-Allow-Origin": "*"
+            "Access-Control-Allow-Origin": "*",
+            ...buildEdgeTimingHeaders({ target_ms: Date.now() - uploadT0, hops: 1 }, uploadColo),
           }
         });
       }
@@ -1901,6 +2093,9 @@ export default {
       newRes.headers.set("Access-Control-Allow-Origin", "*");
       newRes.headers.delete("Set-Cookie");
       newRes.headers.delete("X-Worker-Debug-Log");
+      for (const [k, v] of Object.entries(buildEdgeTimingHeaders({ target_ms: Date.now() - uploadT0, hops: 1 }, uploadColo))) {
+        newRes.headers.set(k, v);
+      }
       return newRes;
     }
 
@@ -1916,10 +2111,11 @@ export default {
     }
 
     // 3. Atomic Macro Execution (?macro=true)
+    const edgeColo = request.cf?.colo || null;
     if (url.searchParams.get("macro") === "true" || request.headers.get("X-Proxy-Macro") === "true") {
       try {
         const payload = await request.json();
-        return await handleMacroRequest(payload);
+        return await handleMacroRequest(payload, edgeColo);
       } catch (err) {
         if (err instanceof UpstreamDestinationError) {
           return new Response(JSON.stringify({error: err.message, cms_down: false}), {
@@ -1943,14 +2139,18 @@ export default {
     try {
       const checkedTarget = checkUpstreamUrl(targetUrl).href;
       if (!useNativeRedirects) {
+        const t0 = Date.now();
         const newReq = new Request(checkedTarget, new Request(request, { redirect: 'manual' }));
         const response = await fetchUpstream(newReq);
         const newRes = new Response(response.body, response);
         newRes.headers.delete("X-Worker-Debug-Log");
         newRes.headers.set("Access-Control-Allow-Origin", "*");
+        for (const [k, v] of Object.entries(buildEdgeTimingHeaders({ target_ms: Date.now() - t0, hops: 1 }, edgeColo))) {
+          newRes.headers.set(k, v);
+        }
         return newRes;
       } else {
-        return await nativeRedirectProxy(request, checkedTarget);
+        return await nativeRedirectProxy(request, checkedTarget, edgeColo);
       }
     } catch (err) {
       return err instanceof UpstreamDestinationError

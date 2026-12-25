@@ -1287,6 +1287,72 @@
         });
     }
     
+    // Low-priority background LMS session warming & stale attendance refresh after snapshot paint
+    {% if not is_syncing %}
+    (function scheduleDashboardBackgroundTasks() {
+        const WARM_KEY = 'unitrack_lms_warm_ts';
+        const WARM_TTL_MS = 15 * 60 * 1000;
+        const ATT_KEY = 'unitrack_att_bg_ts';
+        const ATT_TTL_MS = 10 * 60 * 1000;
+
+        const runBackgroundTasks = () => {
+            const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content');
+            const headers = { 'Content-Type': 'application/json' };
+            if (csrfToken) headers['X-CSRFToken'] = csrfToken;
+
+            let shouldWarm = true;
+            try {
+                const lastWarm = parseInt(sessionStorage.getItem(WARM_KEY) || '0', 10);
+                if (lastWarm && (Date.now() - lastWarm) < WARM_TTL_MS) shouldWarm = false;
+            } catch (e) {}
+
+            if (shouldWarm) {
+                fetch('/lms/api/session/warm', {
+                    method: 'POST',
+                    headers,
+                    body: '{}',
+                    priority: 'low',
+                })
+                    .then(res => (res.ok ? res.json() : null))
+                    .then(data => {
+                        if (data && data.success) {
+                            try { sessionStorage.setItem(WARM_KEY, String(Date.now())); } catch (e) {}
+                        }
+                    })
+                    .catch(() => {});
+            }
+
+            let shouldRefreshAtt = true;
+            try {
+                const lastAtt = parseInt(sessionStorage.getItem(ATT_KEY) || '0', 10);
+                if (lastAtt && (Date.now() - lastAtt) < ATT_TTL_MS) shouldRefreshAtt = false;
+            } catch (e) {}
+
+            if (shouldRefreshAtt) {
+                fetch('/attendance/api/background-refresh', {
+                    method: 'POST',
+                    headers,
+                    body: '{}',
+                    priority: 'low',
+                })
+                    .then(res => (res.ok ? res.json() : null))
+                    .then(data => {
+                        if (data && data.success) {
+                            try { sessionStorage.setItem(ATT_KEY, String(Date.now())); } catch (e) {}
+                        }
+                    })
+                    .catch(() => {});
+            }
+        };
+
+        if ('scheduler' in window && 'postTask' in window.scheduler) {
+            window.scheduler.postTask(runBackgroundTasks, { priority: 'background', delay: 1200 }).catch(() => {});
+        } else {
+            setTimeout(runBackgroundTasks, 1200);
+        }
+    })();
+    {% endif %}
+
     });
 </script>
 {% endblock %}

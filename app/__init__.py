@@ -235,9 +235,10 @@ def create_app():
             app.logger.warning("[STARTUP] LMS compatibility issues detected:")
             app.logger.info(compatibility_report)
         
-        # Initialize LMS service
+        # Initialize LMS service (reuse shared route singleton so memory caches stay unified)
         app.logger.info("[STARTUP] Initializing LMS service...")
-        app.lms_service = LMSService()
+        from app.routes.lms import lms_service as shared_lms_service
+        app.lms_service = shared_lms_service
         app.logger.info("[STARTUP] LMS service initialized successfully")
         
         # Initialize LMS Cache Service

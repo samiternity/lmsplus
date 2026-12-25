@@ -4,6 +4,12 @@ import logging.handlers
 import os
 import json
 import re
+import sys
+import time
+import random
+import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from typing import Dict, Any, Optional
 from pathlib import Path
@@ -63,54 +69,89 @@ def strip_emojis(text: str) -> str:
     cleaned = EMOJI_PATTERN.sub('', str(text))
     return re.sub(r'  +', ' ', cleaned).strip()
 
+_STANDARD_LOG_RECORD_ATTRS = frozenset({
+    'name', 'msg', 'args', 'levelname', 'levelno', 'pathname', 'filename',
+    'module', 'exc_info', 'exc_text', 'stack_info', 'lineno', 'funcName',
+    'created', 'msecs', 'relativeCreated', 'thread', 'threadName',
+    'processName', 'process', 'message', 'asctime', 'taskName',
+})
+
+
+def _get_gcp_trace_field() -> Optional[str]:
+    """Return Cloud Logging trace correlation field from Flask request headers if available."""
+    try:
+        from flask import has_request_context, request
+        if not has_request_context():
+            return None
+        header = request.headers.get('X-Cloud-Trace-Context')
+        if not header:
+            return None
+        trace_id = header.split('/', 1)[0].strip()
+        if not trace_id:
+            return None
+        project_id = (
+            os.environ.get('FIREBASE_PROJECT_ID')
+            or os.environ.get('GOOGLE_CLOUD_PROJECT')
+            or ''
+        ).strip()
+        if project_id:
+            return f"projects/{project_id}/traces/{trace_id}"
+        return trace_id
+    except Exception:
+        return None
+
+
 class LMSLogFormatter(logging.Formatter):
-    """Custom formatter for LMS logs with structured output"""
-    
+    """Custom formatter for LMS logs with GCP Cloud Logging structured JSON output."""
+
     def __init__(self):
         super().__init__()
-        
+
     def format(self, record):
-        # Create structured log entry
+        # Use GCP Cloud Logging's native `severity` field alongside `level`.
+        severity = getattr(record, 'severity', None) or record.levelname
         log_entry = {
             'timestamp': datetime.fromtimestamp(record.created).isoformat(),
+            'severity': severity,
             'level': record.levelname,
             'logger': record.name,
             'message': strip_emojis(record.getMessage()),
             'module': record.module,
             'function': record.funcName,
-            'line': record.lineno
+            'line': record.lineno,
         }
-        
-        # Add extra fields if present
-        if hasattr(record, 'error_code'):
-            log_entry['error_code'] = record.error_code
-            
+
+        trace_val = _get_gcp_trace_field()
+        if trace_val:
+            log_entry['logging.googleapis.com/trace'] = trace_val
+
         cms_id = None
         if hasattr(record, 'account_id') and record.account_id:
             cms_id = resolve_enrollment(record.account_id)
-        
+
         try:
             from flask import has_request_context, g
             if not cms_id and has_request_context() and getattr(g, 'cms_id', None):
                 cms_id = g.cms_id
         except ImportError:
             pass
-            
+
         if cms_id:
             log_entry['account_id'] = cms_id
-            
-        if hasattr(record, 'operation'):
-            log_entry['operation'] = record.operation
-        if hasattr(record, 'category'):
-            log_entry['category'] = record.category
-        if hasattr(record, 'severity'):
-            log_entry['severity'] = record.severity
-        
+
+        # Preserve all structured extra fields (duration_seconds, phases_ms, counts, etc.)
+        for key, value in record.__dict__.items():
+            if key in _STANDARD_LOG_RECORD_ATTRS or key.startswith('_'):
+                continue
+            if key in ('account_id', 'severity') or value is None:
+                continue
+            log_entry[key] = value
+
         # Add exception info if present
         if record.exc_info:
             log_entry['exception'] = self.formatException(record.exc_info)
-        
-        return json.dumps(log_entry, ensure_ascii=False)
+
+        return json.dumps(log_entry, ensure_ascii=False, default=str)
 
 class LMSLogger:
     """
@@ -355,3 +396,274 @@ def log_security_event(event_type: str, **kwargs):
 def log_user_activity(activity: str, **kwargs):
     """Convenience function to log user activity"""
     lms_logger.log_user_activity(activity, **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Structured Per-Operation Scraper Telemetry (SCRAPER_TIMING for Cloud Logging)
+# ---------------------------------------------------------------------------
+
+_active_scraper_trace: ContextVar[Optional['ScraperTrace']] = ContextVar(
+    'active_scraper_trace', default=None
+)
+
+
+class ScraperTrace:
+    """Collects per-phase latency, Firestore counts, and Edge Worker timings for one operation."""
+
+    def __init__(self, operation: str, account_id: Optional[str] = None, route: Optional[str] = None):
+        self.operation = operation
+        self.account_id = account_id
+        self.route = route
+        self._start = time.perf_counter()
+        self._lock = threading.Lock()
+        self.phases_ms: Dict[str, float] = {}
+        self.counts: Dict[str, int] = {
+            'firestore_reads': 0,
+            'firestore_writes': 0,
+            'firestore_cache_hits': 0,
+            'edge_requests': 0,
+            'upstream_hops': 0,
+        }
+        self.session_source: Optional[str] = None
+        self.cache_status: Optional[str] = None
+        self.edge_provider: Optional[str] = None
+        self.edge_colo: Optional[str] = None
+        self.edge_timing: Dict[str, Any] = {}
+        self.extra: Dict[str, Any] = {}
+        self.success: bool = True
+        self.error_type: Optional[str] = None
+        self._emitted: bool = False
+
+    def add_phase(self, phase: str, duration_ms: float):
+        if duration_ms < 0:
+            return
+        with self._lock:
+            self.phases_ms[phase] = round(self.phases_ms.get(phase, 0.0) + duration_ms, 2)
+
+    def inc(self, counter: str, delta: int = 1):
+        with self._lock:
+            self.counts[counter] = self.counts.get(counter, 0) + delta
+
+    def record_edge(
+        self,
+        *,
+        provider: Optional[str] = None,
+        colo: Optional[str] = None,
+        timing: Optional[Dict[str, Any]] = None,
+        duration_ms: Optional[float] = None,
+    ):
+        with self._lock:
+            self.counts['edge_requests'] = self.counts.get('edge_requests', 0) + 1
+            if duration_ms is not None:
+                self.phases_ms['edge_http_ms'] = round(
+                    self.phases_ms.get('edge_http_ms', 0.0) + duration_ms, 2
+                )
+            if provider:
+                self.edge_provider = provider
+            if colo:
+                self.edge_colo = colo
+            if isinstance(timing, dict):
+                hops = timing.get('hops')
+                if isinstance(hops, (int, float)):
+                    self.counts['upstream_hops'] = self.counts.get('upstream_hops', 0) + int(hops)
+                for k, v in timing.items():
+                    if k == 'colo' and v and not self.edge_colo:
+                        self.edge_colo = str(v)
+                    elif k.endswith('_ms') and isinstance(v, (int, float)):
+                        self.edge_timing[k] = round(self.edge_timing.get(k, 0.0) + float(v), 2)
+                    elif k != 'hops':
+                        self.edge_timing[k] = v
+
+    def set_fields(self, **kwargs):
+        with self._lock:
+            for key, value in kwargs.items():
+                if value is None:
+                    continue
+                if key == 'session_source':
+                    self.session_source = str(value)
+                elif key == 'cache_status':
+                    self.cache_status = str(value)
+                elif key == 'edge_provider':
+                    self.edge_provider = str(value)
+                elif key == 'edge_colo':
+                    self.edge_colo = str(value)
+                elif key == 'account_id':
+                    self.account_id = str(value)
+                elif key == 'success':
+                    self.success = bool(value)
+                elif key == 'error_type':
+                    self.error_type = str(value)
+                else:
+                    self.extra[key] = value
+
+    def _should_emit(self, total_ms: float) -> tuple[bool, float]:
+        from app.config import get_config
+
+        cfg = get_config()
+        try:
+            slow_ms = float(os.environ.get('SCRAPER_TELEMETRY_SLOW_MS', '2000'))
+        except ValueError:
+            slow_ms = 2000.0
+
+        is_reauth = (
+            self.session_source in ('atomic_reauth', 'atomic_lms_fetch', 'atomic_lms_gateway', 'legacy_fallback')
+            or bool(self.extra.get('reauth_triggered'))
+        )
+
+        # Testing & local always capture 100%; production always captures errors, slow ops, and re-auths.
+        if cfg.is_testing or cfg.is_local or not self.success or total_ms >= slow_ms or is_reauth:
+            return True, 1.0
+
+        default_rate = 0.10 if cfg.is_production else 1.0
+        try:
+            sample_rate = float(os.environ.get('SCRAPER_TELEMETRY_SAMPLE_RATE', str(default_rate)))
+        except ValueError:
+            sample_rate = default_rate
+
+        if sample_rate >= 1.0:
+            return True, 1.0
+        if sample_rate <= 0.0:
+            return False, 0.0
+        return (random.random() <= sample_rate), sample_rate
+
+    def finish(self) -> Optional[Dict[str, Any]]:
+        if self._emitted:
+            return None
+        self._emitted = True
+
+        total_ms = round((time.perf_counter() - self._start) * 1000.0, 2)
+        should_emit, sample_rate = self._should_emit(total_ms)
+        if not should_emit:
+            return None
+
+        route = self.route
+        account_id = self.account_id
+        try:
+            from flask import has_request_context, request, g
+            if has_request_context():
+                if not route:
+                    route = request.path
+                if not account_id and getattr(g, 'cms_id', None):
+                    account_id = g.cms_id
+        except Exception:
+            pass
+
+        resolved_account = resolve_enrollment(account_id) if account_id else None
+
+        payload: Dict[str, Any] = {
+            'severity': 'INFO' if self.success else 'WARNING',
+            'event_type': 'SCRAPER_TIMING',
+            'operation': self.operation,
+            'total_ms': total_ms,
+            'phases_ms': self.phases_ms,
+            'counts': self.counts,
+            'success': self.success,
+            'sample_rate': sample_rate,
+        }
+        if resolved_account:
+            payload['account_id'] = resolved_account
+        if route:
+            payload['route'] = route
+        if self.session_source:
+            payload['session_source'] = self.session_source
+        if self.cache_status:
+            payload['cache_status'] = self.cache_status
+        if self.edge_provider:
+            payload['edge_provider'] = self.edge_provider
+        if self.edge_colo:
+            payload['edge_colo'] = self.edge_colo
+        if self.edge_timing:
+            payload['edge_timing'] = self.edge_timing
+        if self.error_type:
+            payload['error_type'] = self.error_type
+        if self.extra:
+            payload['meta'] = self.extra
+
+        trace_val = _get_gcp_trace_field()
+        if trace_val:
+            payload['logging.googleapis.com/trace'] = trace_val
+
+        print(json.dumps(payload, ensure_ascii=False, default=str), flush=True, file=sys.stdout)
+        return payload
+
+
+def get_current_trace() -> Optional[ScraperTrace]:
+    return _active_scraper_trace.get()
+
+
+def record_trace_phase(phase: str, duration_ms: float):
+    trace = _active_scraper_trace.get()
+    if trace is not None:
+        trace.add_phase(phase, duration_ms)
+
+
+def record_trace_count(counter: str, delta: int = 1):
+    trace = _active_scraper_trace.get()
+    if trace is not None:
+        trace.inc(counter, delta)
+
+
+def record_trace_edge(
+    *,
+    provider: Optional[str] = None,
+    colo: Optional[str] = None,
+    timing: Optional[Dict[str, Any]] = None,
+    duration_ms: Optional[float] = None,
+):
+    trace = _active_scraper_trace.get()
+    if trace is not None:
+        trace.record_edge(provider=provider, colo=colo, timing=timing, duration_ms=duration_ms)
+
+
+def set_trace_fields(**kwargs):
+    trace = _active_scraper_trace.get()
+    if trace is not None:
+        trace.set_fields(**kwargs)
+
+
+def parse_edge_timing_headers(headers) -> tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """Extract edge colo and timing JSON dict from Cloudflare/Supabase proxy response headers."""
+    if not headers:
+        return None, None
+    colo = headers.get('X-Edge-Colo')
+    if not colo:
+        cf_ray = headers.get('CF-Ray') or headers.get('cf-ray') or ''
+        if '-' in cf_ray:
+            colo = cf_ray.rsplit('-', 1)[-1].strip() or None
+    timing_dict = None
+    raw_timing = headers.get('X-Edge-Timing')
+    if raw_timing:
+        try:
+            parsed = json.loads(raw_timing)
+            if isinstance(parsed, dict):
+                timing_dict = parsed
+                if not colo and parsed.get('colo'):
+                    colo = str(parsed['colo'])
+        except Exception:
+            pass
+    return colo, timing_dict
+
+
+@contextmanager
+def scraper_trace(operation: str, account_id: Optional[str] = None, route: Optional[str] = None):
+    """Context manager for emitting one structured SCRAPER_TIMING span per user operation.
+
+    Nested calls reuse the active outer trace without emitting duplicate log lines.
+    """
+    existing = _active_scraper_trace.get()
+    if existing is not None:
+        if account_id and not existing.account_id:
+            existing.account_id = account_id
+        yield existing
+        return
+
+    trace = ScraperTrace(operation=operation, account_id=account_id, route=route)
+    token = _active_scraper_trace.set(trace)
+    try:
+        yield trace
+    except Exception as exc:
+        trace.set_fields(success=False, error_type=type(exc).__name__)
+        raise
+    finally:
+        trace.finish()
+        _active_scraper_trace.reset(token)

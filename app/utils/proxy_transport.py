@@ -1,12 +1,136 @@
 """Route server requests through explicitly configured, authenticated proxies."""
 
+import functools
 import os
 import re
+import threading
 from urllib.parse import urlsplit
 
+import requests
 from requests.structures import CaseInsensitiveDict
 
 from app.config import get_config
+
+_ORIG_SESSION_GET = requests.Session.get
+_ORIG_SESSION_POST = requests.Session.post
+_ORIG_SESSION_REQUEST = requests.Session.request
+
+try:
+    import httpx
+    import h2  # noqa: F401
+    _HTTP2_AVAILABLE = True
+except ImportError:
+    httpx = None  # type: ignore
+    _HTTP2_AVAILABLE = False
+
+_http2_client = None
+_http2_client_lock = threading.Lock()
+
+
+def _get_http2_client():
+    """Return a process-wide pooled HTTP/2 httpx.Client (multiplexed TLS keep-alive to edge)."""
+    global _http2_client
+    if not _HTTP2_AVAILABLE:
+        return None
+    if _http2_client is None:
+        with _http2_client_lock:
+            if _http2_client is None:
+                _http2_client = httpx.Client(
+                    http2=True,
+                    follow_redirects=False,
+                    limits=httpx.Limits(
+                        max_keepalive_connections=20,
+                        max_connections=50,
+                        keepalive_expiry=30.0,
+                    ),
+                )
+    return _http2_client
+
+
+class _RawHeadersShim:
+    def __init__(self, httpx_headers):
+        self._headers = httpx_headers
+
+    def getlist(self, name):
+        return self._headers.get_list(name)
+
+
+class _RawResponseShim:
+    def __init__(self, httpx_headers):
+        self.headers = _RawHeadersShim(httpx_headers)
+
+
+class _HttpxResponseAdapter:
+    """Thin requests.Response-compatible wrapper around httpx.Response."""
+
+    def __init__(self, resp):
+        self._resp = resp
+        self.status_code = resp.status_code
+        self.headers = CaseInsensitiveDict(resp.headers.items())
+        self.url = str(resp.url)
+        self.reason = resp.reason_phrase
+        self.encoding = resp.encoding or 'utf-8'
+        self.raw = _RawResponseShim(resp.headers)
+        self.cookies = requests.cookies.RequestsCookieJar()
+        for k, v in resp.cookies.items():
+            self.cookies.set(k, v)
+
+    @property
+    def content(self) -> bytes:
+        return self._resp.content
+
+    @property
+    def text(self) -> str:
+        return self._resp.text
+
+    @property
+    def is_redirect(self) -> bool:
+        return self.status_code in (301, 302, 303, 307, 308) and 'location' in self.headers
+
+    @property
+    def ok(self) -> bool:
+        return self.status_code < 400
+
+    def json(self, **kwargs):
+        return self._resp.json(**kwargs)
+
+    def raise_for_status(self):
+        if 400 <= self.status_code < 600:
+            raise requests.exceptions.HTTPError(
+                f"{self.status_code} Error for url: {self.url}", response=self
+            )
+
+    def iter_content(self, chunk_size=8192):
+        return self._resp.iter_bytes(chunk_size=chunk_size)
+
+    def close(self):
+        self._resp.close()
+
+
+def _extract_unpatched_session_call(send):
+    """If `send` is an unpatched requests.Session get/post/request callable, return (session, method)."""
+    if isinstance(send, functools.partial):
+        func = send.func
+        session = getattr(func, '__self__', None)
+        underlying = getattr(func, '__func__', None)
+        if (
+            isinstance(session, requests.Session)
+            and underlying is _ORIG_SESSION_REQUEST
+            and send.args
+            and isinstance(send.args[0], str)
+        ):
+            return session, send.args[0].upper()
+        return None, None
+
+    session = getattr(send, '__self__', None)
+    underlying = getattr(send, '__func__', None)
+    if not isinstance(session, requests.Session):
+        return None, None
+    if underlying is _ORIG_SESSION_GET:
+        return session, 'GET'
+    if underlying is _ORIG_SESSION_POST:
+        return session, 'POST'
+    return None, None
 
 
 # Provider name, URL path, and relative routing weight.
@@ -99,7 +223,13 @@ def macro_endpoints(worker_timeout, supabase_timeout):
 
 
 def proxy_request(send, url, **kwargs):
-    """Send the key per request so redirects and unrelated requests cannot inherit it."""
+    """Send the key per request so redirects and unrelated requests cannot inherit it.
+
+    When `send` is an unpatched `requests.Session` method and HTTP/2 pooling is enabled,
+    routes through a shared HTTP/2 `httpx.Client` to multiplex edge requests over a single
+    warm TLS 1.3 connection. Mocks, custom callables, streaming, and file uploads continue
+    to invoke `send` directly.
+    """
     origin = _origin(url)
     if not origin:
         raise ProxyConfigurationError("No authenticated proxy is configured for this destination.")
@@ -109,5 +239,42 @@ def proxy_request(send, url, **kwargs):
             headers = CaseInsensitiveDict(kwargs.pop("headers", None) or {})
             headers[SERVICE_HEADER] = key
             kwargs["allow_redirects"] = False
+
+            use_h2 = (
+                _HTTP2_AVAILABLE
+                and os.environ.get("USE_HTTP2_PROXY", "true").lower() != "false"
+                and not kwargs.get("stream")
+                and not kwargs.get("files")
+            )
+            if use_h2:
+                session, method = _extract_unpatched_session_call(send)
+                if session is not None and method in ("GET", "POST", "HEAD"):
+                    client = _get_http2_client()
+                    if client is not None:
+                        merged_headers = CaseInsensitiveDict(session.headers)
+                        merged_headers.update(headers)
+                        if "Cookie" not in merged_headers and session.cookies:
+                            cookie_parts = [
+                                f"{c.name}={c.value}" for c in session.cookies if c.name and c.value
+                            ]
+                            if cookie_parts:
+                                merged_headers["Cookie"] = "; ".join(cookie_parts)
+                        req_kwargs = {"headers": dict(merged_headers)}
+                        if "params" in kwargs and kwargs["params"] is not None:
+                            req_kwargs["params"] = kwargs["params"]
+                        if "json" in kwargs and kwargs["json"] is not None:
+                            req_kwargs["json"] = kwargs["json"]
+                        if "data" in kwargs and kwargs["data"] is not None:
+                            req_kwargs["data"] = kwargs["data"]
+                        if "timeout" in kwargs and kwargs["timeout"] is not None:
+                            req_kwargs["timeout"] = kwargs["timeout"]
+                        try:
+                            h2_resp = client.request(method, url, **req_kwargs)
+                            return _HttpxResponseAdapter(h2_resp)
+                        except httpx.TimeoutException as exc:
+                            raise requests.exceptions.Timeout(str(exc)) from exc
+                        except httpx.RequestError as exc:
+                            raise requests.exceptions.ConnectionError(str(exc)) from exc
+
             return send(url, headers=headers, **kwargs)
     raise ProxyConfigurationError("No authenticated proxy is configured for this destination.")

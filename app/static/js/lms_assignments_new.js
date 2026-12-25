@@ -288,6 +288,19 @@ document.addEventListener('DOMContentLoaded', function () {
                 if (data.is_stale && data.task_id) {
                     showRefreshingBadge('assignments');
                     pollRefreshStatus(data.task_id, 'assignments');
+                } else if (data.is_stale && data.needs_refresh) {
+                    showRefreshingBadge('assignments');
+                    let refreshUrl = `/lms/api/assignments/fetch?course=${encodeURIComponent(course)}&refresh=true`;
+                    if (semester) refreshUrl += `&semester=${encodeURIComponent(semester)}`;
+                    fetch(refreshUrl, { priority: 'low' })
+                        .then(r => r.json())
+                        .then(fresh => {
+                            hideRefreshingBadge();
+                            if (fresh && fresh.success && Array.isArray(fresh.assignments)) {
+                                displayAssignments(fresh.assignments);
+                            }
+                        })
+                        .catch(() => hideRefreshingBadge());
                 }
             })
             .catch(error => {
@@ -971,6 +984,22 @@ document.addEventListener('DOMContentLoaded', function () {
             modal.focus({ preventScroll: true });
         }
 
+        // Pre-warm the edge upload token while the user picks their file so Submit starts immediately
+        if (modal) {
+            const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content');
+            const prefetchHeaders = { 'Content-Type': 'application/json' };
+            if (csrfToken) prefetchHeaders['X-CSRFToken'] = csrfToken;
+            modal._prefetchedTokenAt = Date.now();
+            modal._prefetchedTokenPromise = fetch('/lms/api/assignments/upload-token', {
+                method: 'POST',
+                headers: prefetchHeaders,
+                body: JSON.stringify({ refresh: false }),
+                priority: 'low',
+            })
+                .then(res => (res.ok ? res.json() : null))
+                .catch(() => null);
+        }
+
         // Wire up dropzone and interactive controls
         const uploadForm = document.getElementById('uploadAssignmentForm');
         const closeBtn = document.getElementById('uploadModalCloseBtn');
@@ -1448,14 +1477,35 @@ document.addEventListener('DOMContentLoaded', function () {
             triggerError(msg);
         }
 
-        // 1. Get secure Edge Upload Token from Cloud Run (auto-refreshing once on 401 expiry)
+        // 1. Get secure Edge Upload Token from Cloud Run (reuse prefetched token when fresh, auto-refresh on 401)
         const performEdgeUpload = (forceRefresh = false) => {
-            fetch('/lms/api/assignments/upload-token', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ refresh: !!forceRefresh })
-            })
-                .then(res => res.json())
+            const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content');
+            const tokenHeaders = { 'Content-Type': 'application/json' };
+            if (csrfToken) tokenHeaders['X-CSRFToken'] = csrfToken;
+
+            const canUsePrefetched = (
+                !forceRefresh
+                && modal
+                && modal._prefetchedTokenPromise
+                && (Date.now() - (modal._prefetchedTokenAt || 0)) < 90000
+            );
+            const tokenPromise = canUsePrefetched
+                ? modal._prefetchedTokenPromise.then(cached => {
+                    modal._prefetchedTokenPromise = null;
+                    if (cached && cached.success && cached.upload_url) return cached;
+                    return fetch('/lms/api/assignments/upload-token', {
+                        method: 'POST',
+                        headers: tokenHeaders,
+                        body: JSON.stringify({ refresh: false })
+                    }).then(res => res.json());
+                })
+                : fetch('/lms/api/assignments/upload-token', {
+                    method: 'POST',
+                    headers: tokenHeaders,
+                    body: JSON.stringify({ refresh: !!forceRefresh })
+                }).then(res => res.json());
+
+            tokenPromise
                 .then(tokenData => {
                     if (!tokenData.success) {
                         restoreFormOnError(tokenData.error || 'Could not prepare upload session.');

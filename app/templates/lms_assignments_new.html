@@ -1001,39 +1001,37 @@
                     });
 
                     setStep(3); // finalizing
-                    setTimeout(() => {
-                        document.getElementById('initialLoadingState').style.display = 'none';
-                        document.getElementById('mainContent').style.display = 'block';
-                        
-                        // Sync semester TomSelect if it exists
-                        if (semesterSelect && semesterSelect.tomselect) {
-                            semesterSelect.tomselect.sync();
+                    document.getElementById('initialLoadingState').style.display = 'none';
+                    document.getElementById('mainContent').style.display = 'block';
+
+                    // Sync semester TomSelect if it exists
+                    if (semesterSelect && semesterSelect.tomselect) {
+                        semesterSelect.tomselect.sync();
+                    }
+
+                    const courseSelect = document.getElementById('courseSelect');
+                    if (data.courses && data.courses.length > 0 && courseSelect) {
+                        courseSelect.innerHTML = '<option value="" disabled hidden selected>Select a course...</option>';
+                        data.courses.forEach((course) => {
+                            const option = document.createElement('option');
+                            option.value = course.code;
+                            option.textContent = course.name;
+                            courseSelect.appendChild(option);
+                        });
+
+                        // Sync course TomSelect if it exists
+                        if (courseSelect && courseSelect.tomselect) {
+                            courseSelect.tomselect.sync();
+                            courseSelect.tomselect.setValue('');
                         }
 
-                        const courseSelect = document.getElementById('courseSelect');
-                        if (data.courses && data.courses.length > 0 && courseSelect) {
-                            courseSelect.innerHTML = '<option value="" disabled hidden selected>Select a course...</option>';
-                            data.courses.forEach((course) => {
-                                const option = document.createElement('option');
-                                option.value = course.code;
-                                option.textContent = course.name;
-                                courseSelect.appendChild(option);
-                            });
-                            
-                            // Sync course TomSelect if it exists
-                            if (courseSelect && courseSelect.tomselect) {
-                                courseSelect.tomselect.sync();
-                                courseSelect.tomselect.setValue('');
-                            }
-                            
-                            if (courseSelect.options.length > 1) {
-                                // Do not auto-select the first course, leave it at 'Select a course...'
-                                // Just remove the loading state
-                            }
-                        } else if (semesterSelect.value) {
-                            semesterSelect.dispatchEvent(new Event('change'));
+                        if (courseSelect.options.length > 1) {
+                            // Do not auto-select the first course, leave it at 'Select a course...'
+                            // Just remove the loading state
                         }
-                    }, 400);
+                    } else if (semesterSelect.value) {
+                        semesterSelect.dispatchEvent(new Event('change'));
+                    }
                 } else {
                     stopSimulatedProgress();
                     if (data.survey_required || data.error === 'CMS_SURVEY_REQUIRED') {
