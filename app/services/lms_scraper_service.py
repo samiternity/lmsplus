@@ -26,7 +26,9 @@ class LMSScrapingError(Exception):
 
 class LMSParsingError(Exception):
     """Exception raised when HTML parsing fails"""
-    pass
+    def __init__(self, message="", *, reason=None):
+        super().__init__(message)
+        self.reason = reason
 
 class LMSAuthenticationRequired(Exception):
     """The strict connector request needs a refreshed university session."""
@@ -1273,7 +1275,7 @@ class LMSScraperService:
         """
         try:
             if not html_content or not html_content.strip():
-                raise LMSParsingError("Empty HTML content")
+                raise LMSParsingError("Empty HTML content", reason="empty_html")
             
             soup = BeautifulSoup(html_content, 'html.parser')
             
@@ -2436,7 +2438,7 @@ class LMSScraperService:
             
             if not assignment_table:
                 if strict:
-                    raise LMSParsingError("The university assignment table was not recognized")
+                    raise LMSParsingError("The university assignment table was not recognized", reason="missing_table")
                 logger.warning("No assignment table found in HTML")
                 # DEBUG: Log what tables we can find
                 all_tables = soup.find_all('table')
@@ -2453,7 +2455,7 @@ class LMSScraperService:
             logger.debug(f"Found {len(rows)} rows in assignment table")
             if not rows:
                 if strict:
-                    raise LMSParsingError("The university assignment table has no header")
+                    raise LMSParsingError("The university assignment table has no header", reason="missing_header")
                 logger.warning("No rows found in assignment table")
                 return []
             
@@ -2492,26 +2494,32 @@ class LMSScraperService:
                                 ('no assignment', 'no record', 'no data', 'nothing to display')):
                             continue
                         if len(cells) <= max(column_mapping.values(), default=0):
-                            raise LMSParsingError("An assignment row has missing columns")
+                            raise LMSParsingError("An assignment row has missing columns", reason="missing_columns")
                     assignment = self._parse_assignment_row(row, column_mapping, row_index, course_info)
                     if assignment:
                         assignments.append(assignment)
                     elif strict:
-                        raise LMSParsingError("An assignment row could not be parsed")
+                        raise LMSParsingError("An assignment row could not be parsed", reason="row_parse_failed")
+                except LMSParsingError:
+                    if strict:
+                        raise
+                    continue
                 except Exception as e:
                     if strict:
-                        raise LMSParsingError("An assignment row could not be parsed") from e
+                        raise LMSParsingError("An assignment row could not be parsed", reason="row_parse_failed") from e
                     logger.warning(f"Failed to parse assignment row {row_index}: {e}")
                     continue
             
             logger.debug(f"Successfully parsed {len(assignments)} assignments from HTML")
             return assignments
             
+        except LMSParsingError:
+            raise
         except Exception as e:
             logger.error(f"Failed to parse assignment data: {e}")
             raise LMSParsingError(f"Assignment data parsing failed: {e}")
 
-    def parse_course_assignments_response(self, response, course_code):
+    def parse_course_assignments_response(self, response, course_code, *, expected_course_name=None):
         """Strict read-only adapter; the caller owns request deadlines and recovery.
 
         Unlike legacy dashboard scraping, authentication and unknown markup are
@@ -2522,11 +2530,16 @@ class LMSScraperService:
         if response.status_code != 200:
             raise LMSNetworkError("University assignment request failed")
         soup = self._parse_html(response.text, self.assignments_url)
-        select = soup.find('select', id='courseId')
-        selected = select.find('option', selected=True) if select else None
-        if selected and unquote(selected.get('value', '')) != course_code:
-            raise LMSParsingError("University returned a different course")
-        return self.parse_assignment_data(soup, self._extract_selected_course_info(soup, course_code), strict=True)
+        if expected_course_name:
+            course_info = self._extract_selected_course_info(
+                soup, course_code, expected_course_name=expected_course_name, strict=True)
+        else:
+            select = soup.find('select', id='courseId')
+            selected = select.find('option', selected=True) if select else None
+            if selected and unquote(selected.get('value', '').strip()) != unquote(course_code.strip()):
+                raise LMSParsingError("University returned a different course", reason="course_mismatch")
+            course_info = self._extract_selected_course_info(soup, course_code)
+        return self.parse_assignment_data(soup, course_info, strict=True)
     
     def _looks_like_header_row(self, cells) -> bool:
         """
@@ -2809,14 +2822,14 @@ class LMSScraperService:
                     expected = normalize_label(expected_course_name)
                     named = [option for option in options if normalize_label(option.get_text(strip=True)) == expected]
                     if not expected or len(named) != 1:
-                        raise LMSParsingError('Course name is missing or ambiguous')
+                        raise LMSParsingError('Course name is missing or ambiguous', reason='course_ambiguous')
                     selected = course_select.find_all('option', selected=True)
                     if len(selected) > 1 or (selected and selected[0] is not named[0]):
-                        raise LMSParsingError('University returned a different course')
+                        raise LMSParsingError('University returned a different course', reason='course_mismatch')
                     if not selected and (len(matches) != 1 or matches[0] is not named[0]):
-                        raise LMSParsingError('University course context could not be verified')
+                        raise LMSParsingError('University course context could not be verified', reason='course_unverified')
                     if expected == normalize_label(unquote(named[0].get('value', ''))):
-                        raise LMSParsingError('Course label is a transport token')
+                        raise LMSParsingError('Course label is a transport token', reason='course_token_label')
                     return {'course_code': course_code, 'course_name': expected_course_name.strip()}
                 # Find the selected option or the option with matching value
                 selected_option = matches[0] if len(matches) == 1 else None
@@ -2832,7 +2845,7 @@ class LMSScraperService:
             # Fallback: use course code as name
             # Keep unknown labels empty instead of exposing the historical token fallback.
             if strict:
-                raise LMSParsingError('University course dropdown is missing')
+                raise LMSParsingError('University course dropdown is missing', reason='missing_dropdown')
             logger.debug('Could not extract a course name from dropdown')
             return {
                 'course_code': course_code,

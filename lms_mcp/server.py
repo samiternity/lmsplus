@@ -13,6 +13,7 @@ from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.routes import MetadataHandler, build_metadata, cors_middleware
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.transport_security import TransportSecuritySettings
+from starlette.responses import Response
 from starlette.routing import Route
 
 from lms_mcp.client_metadata import TOKEN_AUTH_METHODS
@@ -46,6 +47,16 @@ def identify_authorization_errors(handler, settings):
                 message = {**message, 'headers': headers}
             await send(message)
         await handler(scope, receive, send_response)
+    return handle
+
+
+def reject_stateless_get_sse(handler):
+    """Reject authenticated GET /mcp SSE probes cleanly on stateless JSON-only servers."""
+    async def handle(scope, receive, send):
+        if scope['type'] == 'http' and scope['method'] == 'GET':
+            await Response(status_code=405, headers={'Allow': 'POST'})(scope, receive, send)
+            return
+        await handler(scope, receive, send)
     return handle
 
 
@@ -86,7 +97,8 @@ def build_student_server(runtime):
         Returns status, course/assignment choices or selected assignment metadata;
         readable document text and images are separate content blocks. No submission or upload.
         """
-        return await run_assignment(runtime.assignments.get, course, assignment_id, response_format=response_format)
+        return await run_assignment(runtime.assignments.get, course, assignment_id,
+                                    response_format=response_format, recheck_auth=True)
 
     @server.tool(name='lmsplus_list_assignments', annotations=types.ToolAnnotations(read_only_hint=True, destructive_hint=False,
                                                    idempotent_hint=True, open_world_hint=False))
@@ -106,7 +118,7 @@ def build_student_server(runtime):
         """
         def page(account_id, requested_status, deadline):
             return runtime.assignments.list_snapshot(account_id, requested_status, deadline, limit=limit, offset=offset)
-        return await run_assignment(page, status, response_format=response_format)
+        return await run_assignment(page, status, response_format=response_format, recheck_auth=False)
 
     # Preserve names used by existing clients while recommending prefixed tools
     # for discovery alongside other MCP servers. Both use the same implementation.
@@ -117,22 +129,30 @@ def build_student_server(runtime):
             annotations=types.ToolAnnotations(read_only_hint=True, destructive_hint=False,
                                                idempotent_hint=True, open_world_hint=live))
 
-    async def run_assignment(operation, *arguments, response_format='json') -> types.CallToolResult:
+    async def run_assignment(operation, *arguments, response_format='json', recheck_auth=True) -> types.CallToolResult:
         token = get_access_token()
         if not token or not token.claims or not token.claims.get('account_id'):
             raise ValueError('A student connection is required')
         deadline = Deadline()
         outcome = 'service_failure'
+        failure_reason = None
         method = None
         is_error = False
         try:
             result = await asyncio.wait_for(asyncio.to_thread(operation,
                 token.claims['account_id'], *arguments, deadline), timeout=deadline.remaining())
-            # Revocation or ownership changes during a long download must also
+            # Revocation or ownership changes during a long live read must also
             # prevent disclosure, not only prevent the next request.
-            with deadline.timing.measure('authorization_recheck'):
-                if await asyncio.wait_for(runtime.oauth.load_access_token(token.token), deadline.remaining()) is None:
-                    raise ConnectorError('connection_unavailable', 'The connection was disconnected. Reconnect LMS+ in your AI app.')
+            if recheck_auth:
+                with deadline.timing.measure('authorization_recheck'):
+                    recheck = getattr(runtime.oauth, 'recheck_access_token', None)
+                    still_valid = (await asyncio.wait_for(recheck(token), deadline.remaining())
+                                   if recheck else
+                                   await asyncio.wait_for(runtime.oauth.load_access_token(token.token),
+                                                          deadline.remaining()) is not None)
+                    if not still_valid:
+                        raise ConnectorError('connection_unavailable',
+                                             'The connection was disconnected. Reconnect LMS+ in your AI app.')
             data = result.data
             content = [types.TextContent(type='text', text=result_text(data, response_format))]
             content.extend(types.TextContent(**block) if block['type'] == 'text' else types.ImageContent(**block)
@@ -148,6 +168,7 @@ def build_student_server(runtime):
             code = error.code if isinstance(error, ConnectorError) else 'processing_limit'
             message = error.message if isinstance(error, ConnectorError) else 'Assignment processing timed out. Please retry.'
             outcome = 'timeout' if isinstance(error, asyncio.TimeoutError) else code
+            failure_reason = error.reason if isinstance(error, ConnectorError) else None
             is_error = True
             data = {'status': code, 'message': message}
             content = [types.TextContent(type='text', text=result_text(data, response_format))]
@@ -158,9 +179,15 @@ def build_student_server(runtime):
             content = [types.TextContent(type='text', text=result_text(data, response_format))]
         finally:
             metrics = deadline.timing.snapshot()
-            logger.info(json.dumps({'event': 'lms_mcp_assignment_timing', 'outcome': outcome, **metrics}))
+            event = {'event': 'lms_mcp_assignment_timing', 'outcome': outcome, **metrics}
+            if failure_reason:
+                event['failure_reason'] = failure_reason
+            logger.info(json.dumps(event))
+        meta = {'preparation_method': method, **metrics}
+        if failure_reason:
+            meta['failure_reason'] = failure_reason
         return types.CallToolResult(content=content, structured_content=data, is_error=is_error,
-            meta={'lmsplus': {'preparation_method': method, **metrics}})
+            meta={'lmsplus': meta})
 
     allowed_hosts = [urlsplit(settings.origin).netloc, *settings.proxy_hosts]
     app = server.streamable_http_app(streamable_http_path='/mcp', json_response=True, stateless_http=True,
@@ -176,4 +203,6 @@ def build_student_server(runtime):
         cors_middleware(MetadataHandler(metadata).handle, methods), methods=methods))
     authorization_route = next(route for route in app.router.routes if getattr(route, 'path', None) == '/authorize')
     authorization_route.app = identify_authorization_errors(authorization_route.app, settings)
+    mcp_route = next(route for route in app.router.routes if getattr(route, 'path', None) == '/mcp')
+    mcp_route.app.app = reject_stateless_get_sse(mcp_route.app.app)
     return app

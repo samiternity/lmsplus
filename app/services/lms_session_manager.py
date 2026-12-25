@@ -168,11 +168,15 @@ class LMSSessionManager:
                 self._cleanup_session_file(account_id)
                 return None
             
-            # Update last accessed time
+            # Update local cache best-effort without discarding a valid Firestore session
+            # on ephemeral containers where the local account directory does not exist yet.
             session_data['last_accessed'] = datetime.now().isoformat()
-            with open(session_data_path, 'wb') as f:
-                pickle.dump(session_data, f)
-            self._save_to_firestore(account_id, session_data)
+            try:
+                os.makedirs(os.path.dirname(session_data_path), exist_ok=True)
+                with open(session_data_path, 'wb') as f:
+                    pickle.dump(session_data, f)
+            except OSError as cache_err:
+                logger.debug(f"Skipped local session cache write for account {account_id}: {cache_err}")
             
             # Return requested cookie type
             if cookie_type == 'cms':
@@ -411,8 +415,12 @@ class LMSSessionManager:
             session_data['last_accessed'] = datetime.now().isoformat()
             
             # Save updated session data
-            with open(session_data_path, 'wb') as f:
-                pickle.dump(session_data, f)
+            try:
+                os.makedirs(os.path.dirname(session_data_path), exist_ok=True)
+                with open(session_data_path, 'wb') as f:
+                    pickle.dump(session_data, f)
+            except OSError as cache_err:
+                logger.debug(f"Skipped local session cache write during extend for account {account_id}: {cache_err}")
             self._save_to_firestore(account_id, session_data)
             
             logger.debug(f"Extended session for account {account_id} until {new_expires}")

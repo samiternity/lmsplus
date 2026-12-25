@@ -16,6 +16,14 @@ class FirestoreStore:
     def get(self, key):
         return self.db.document(key).get(timeout=5).to_dict()
 
+    def get_many(self, keys):
+        unique = list(dict.fromkeys(keys))
+        if not unique:
+            return {}
+        refs = [self.db.document(key) for key in unique]
+        snapshots = self.db.get_all(refs, timeout=5)
+        return {key: (snap.to_dict() if snap.exists else None) for key, snap in zip(unique, snapshots)}
+
     def put(self, key, value):
         self.db.document(key).set(value, timeout=5)
 
@@ -54,6 +62,10 @@ class MemoryStore:
     def get(self, key):
         with self.lock:
             return copy.deepcopy(self.docs.get(key))
+
+    def get_many(self, keys):
+        with self.lock:
+            return {key: copy.deepcopy(self.docs.get(key)) for key in keys}
 
     def put(self, key, value):
         with self.lock:

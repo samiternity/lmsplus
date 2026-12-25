@@ -27,11 +27,19 @@ def callback_provider(callback):
             ANTIGRAVITY_CALLBACK: 'antigravity'}.get(callback, 'other')
 
 
+SAFE_FAILURE_REASONS = frozenset({
+    'empty_html', 'missing_dropdown', 'course_mismatch', 'course_ambiguous',
+    'course_unverified', 'course_token_label', 'missing_table', 'missing_header',
+    'missing_columns', 'row_parse_failed', 'options_missing',
+})
+
+
 class ConnectorError(Exception):
-    def __init__(self, code, message):
+    def __init__(self, code, message, *, reason=None):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.reason = reason if reason in SAFE_FAILURE_REASONS else None
 
 
 class Deadline:

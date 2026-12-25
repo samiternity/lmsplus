@@ -38,11 +38,13 @@ class SessionCoordinator:
         data = AESGCM(self.key).decrypt(raw[:12], raw[12:], ("mcp-session:" + account_id).encode())
         return UniversitySession(json.loads(data), record["generation"])
 
-    def current(self, account_id):
-        record = self.store.get("mcp_sessions/" + digest(account_id))
+    def from_record(self, account_id, record):
         if not record and self.initial:
             return UniversitySession(self.initial(account_id) or {})
         return self._decode(account_id, record)
+
+    def current(self, account_id):
+        return self.from_record(account_id, self.store.get("mcp_sessions/" + digest(account_id)))
 
     def refresh(self, account_id, rejected_generation, deadline):
         key = "mcp_sessions/" + digest(account_id)
@@ -96,9 +98,9 @@ class SessionCoordinator:
 class RequestSession:
     """One recovery budget shared by options, course scraping, and file download."""
 
-    def __init__(self, coordinator, account_id, deadline):
+    def __init__(self, coordinator, account_id, deadline, *, state=None):
         self.coordinator, self.account_id, self.deadline = coordinator, account_id, deadline
-        self.state = coordinator.current(account_id)
+        self.state = coordinator.current(account_id) if state is None else state
         self.recovered = False
 
     def call(self, operation, *, stage=None):
