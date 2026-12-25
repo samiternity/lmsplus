@@ -343,6 +343,19 @@ class LMSService:
         self._cache_quizzes(account_id, quizzes, semester_code, course_code)
         return quizzes
 
+    def get_cached_options(self, account_id: str, kind: str) -> Optional[Dict[str, Any]]:
+        """Non-blocking lookup for cached semester/course dropdown options (0 upstream calls)."""
+        if not account_id or kind not in ('assignments', 'lecture_notes'):
+            return None
+        cache_key = f"{kind}_options:{account_id}"
+        cached = self._memory_cache.get(cache_key)
+        if not cached:
+            return None
+        expires_at, options = cached
+        if datetime.now() < expires_at and options and options.get('semesters'):
+            return options
+        return None
+
     @handle_service_errors("get_lecture_notes_options")
     def get_lecture_notes_options(self, account_id: str) -> Dict[str, Any]:
         """

@@ -449,3 +449,39 @@ def test_create_authenticated_session_atomic_gateway_does_not_hit_time_unbound_l
     assert session.cookies.get('PHPSESSID') == 'warm123'
     proxy_mock.assert_called_once()
 
+
+def test_static_asset_cache_headers_versioned_and_unversioned(monkeypatch):
+    monkeypatch.setenv('APP_ENV', 'testing')
+    monkeypatch.setenv('USE_FIRESTORE', 'false')
+    monkeypatch.setenv('SECRET_KEY', 'test-secret-key-for-static-headers')
+    from app import create_app
+
+    app = create_app()
+    client = app.test_client()
+
+    res_versioned = client.get('/static/js/main.js?v=2')
+    assert res_versioned.status_code == 200
+    assert res_versioned.headers.get('Cache-Control') == 'public, max-age=31536000, immutable'
+
+    res_unversioned = client.get('/static/js/main.js')
+    assert res_unversioned.status_code == 200
+    assert res_unversioned.headers.get('Cache-Control') == 'public, max-age=86400, stale-while-revalidate=604800'
+
+
+def test_lms_service_get_cached_options_non_blocking():
+    from app.services.lms_service import LMSService
+
+    svc = LMSService()
+    account_id = 'opts-cache-test-acct'
+    assert svc.get_cached_options(account_id, 'assignments') is None
+
+    sample = {
+        'semesters': [{'code': 'S1', 'name': 'Fall 2026'}],
+        'courses': [{'code': 'C1', 'name': 'Algorithms'}],
+    }
+    svc._memory_cache[f'assignments_options:{account_id}'] = (datetime.now() + timedelta(hours=1), sample)
+    assert svc.get_cached_options(account_id, 'assignments') == sample
+
+    svc._memory_cache[f'assignments_options:{account_id}'] = (datetime.now() - timedelta(minutes=1), sample)
+    assert svc.get_cached_options(account_id, 'assignments') is None
+

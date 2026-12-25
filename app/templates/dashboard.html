@@ -4,11 +4,13 @@
 
 {% block header_actions %}
 {% if not no_accounts %}
-<!-- Subtle Background Refresh Indicator Pill -->
+{% if not is_production %}
+<!-- Subtle Background Refresh Indicator Pill (testing/local only) -->
 <div id="dashboardBgRefreshPill" aria-live="polite" style="display: none; align-items: center; gap: 0.4rem; margin-right: 0.5rem; font-size: 0.75rem; color: var(--text-secondary); background: var(--bg-secondary); padding: 0.35rem 0.75rem; border-radius: 2rem; border: 1px solid var(--border-color); white-space: nowrap; font-weight: 500;">
     <i class="fas fa-spinner fa-spin" id="dashboardBgRefreshIcon" style="font-size: 0.7rem; opacity: 0.8;"></i>
     <span id="dashboardBgRefreshText">Updating...</span>
 </div>
+{% endif %}
 <!-- Refresh Data Button (styled like theme/notification icons) -->
 <div class="refresh-data-widget" style="margin-right: 1rem;">
     <a href="{{ url_for('main.refresh_all_cms_data') }}" class="refresh-data-toggle" id="refreshDataToggle" title="Refresh All Data" 

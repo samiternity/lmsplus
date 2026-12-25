@@ -592,10 +592,13 @@ def assignments_new():
         
         logger.info(f"Loading assignments page for account {account_id}")
         
-        # Render page immediately - options will be loaded via AJAX
+        # Render page immediately; pre-hydrate dropdown options when already warm in memory
+        initial_options = lms_service.get_cached_options(account_id, 'assignments')
         return render_template('lms_assignments_new.html',
                              available_semesters=[],
                              available_courses=[],
+                             active_account_id=account_id,
+                             initial_options=initial_options,
                              load_via_ajax=True)
         
     except Exception as e:
@@ -622,10 +625,13 @@ def lecture_notes():
         
         logger.info(f"Loading lecture notes page for account {account_id}")
         
-        # Render page immediately - options will be loaded via AJAX
+        # Render page immediately; pre-hydrate dropdown options when already warm in memory
+        initial_options = lms_service.get_cached_options(account_id, 'lecture_notes')
         return render_template('lms_lecture_notes_new.html',
                              available_semesters=[],
                              available_courses=[],
+                             active_account_id=account_id,
+                             initial_options=initial_options,
                              load_via_ajax=True,
                              lecture_download_origin=file_worker_origin(),
                              native_zip_enabled=os.environ.get("ZIP_NATIVE_DOWNLOADS", "false").lower() == "true")

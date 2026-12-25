@@ -199,6 +199,19 @@ def create_app():
     # Exempt static files from rate limiting
     limiter.exempt(app.view_functions['static'])
 
+    # Cache static assets aggressively in browser and Firebase Hosting CDN edge
+    # so navigations do not re-fetch CSS/JS/images from Cloud Run on every page load.
+    @app.after_request
+    def add_static_cache_headers(response):
+        if request.path.startswith('/static/') and response.status_code == 200:
+            existing_cc = (response.headers.get('Cache-Control') or '').lower()
+            if 'no-store' not in existing_cc and 'private' not in existing_cc:
+                if request.args.get('v'):
+                    response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+                else:
+                    response.headers['Cache-Control'] = 'public, max-age=86400, stale-while-revalidate=604800'
+        return response
+
     # Add context processor for templates
     @app.context_processor
     def utility_processor():

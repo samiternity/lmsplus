@@ -2148,6 +2148,7 @@ document.addEventListener('DOMContentLoaded', function() {
         const WARM_TTL_MS = 15 * 60 * 1000;
 
         const ageIconEl = document.getElementById('attendanceAgeIcon');
+        const showUpdatingUi = {{ 'false' if is_production else 'true' }};
 
         const runBackgroundWork = async () => {
             let shouldRefreshAtt = true;
@@ -2162,12 +2163,14 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (lastWarm && (Date.now() - lastWarm) < WARM_TTL_MS) shouldWarmLms = false;
             } catch (e) {}
 
-            // 1. Refresh stale attendance first, showing a subtle "Updating..." state while in-flight
+            // 1. Refresh stale attendance first; show "Updating..." only on non-production builds
             if (shouldRefreshAtt) {
                 const prevText = ageTextElement ? ageTextElement.textContent : '';
                 const prevIconClass = ageIconEl ? ageIconEl.className : 'far fa-clock';
-                if (ageTextElement) ageTextElement.textContent = 'Updating...';
-                if (ageIconEl) ageIconEl.className = 'fas fa-spinner fa-spin';
+                if (showUpdatingUi) {
+                    if (ageTextElement) ageTextElement.textContent = 'Updating...';
+                    if (ageIconEl) ageIconEl.className = 'fas fa-spinner fa-spin';
+                }
 
                 try {
                     const res = await fetch('/attendance/api/background-refresh', {
@@ -2182,24 +2185,26 @@ document.addEventListener('DOMContentLoaded', function() {
                             try { sessionStorage.setItem(ATT_KEY, String(Date.now())); } catch (e) {}
                         }
                         if (data.refreshed && data.changed) {
-                            if (ageIconEl) ageIconEl.className = 'fas fa-check-circle';
+                            if (showUpdatingUi && ageIconEl) ageIconEl.className = 'fas fa-check-circle';
                             if (ageTextElement) {
                                 ageTextElement.innerHTML = 'New attendance available &middot; <a href="' + window.location.pathname + '" style="color: var(--primary-color); text-decoration: underline;">Reload</a>';
                             }
-                        } else if (data.refreshed) {
+                        } else if (data.refreshed && showUpdatingUi) {
                             if (ageIconEl) ageIconEl.className = 'fas fa-check-circle';
                             if (ageTextElement) ageTextElement.textContent = 'Updated just now';
-                        } else {
+                        } else if (showUpdatingUi) {
                             if (ageIconEl) ageIconEl.className = prevIconClass;
                             if (ageTextElement) ageTextElement.textContent = prevText;
                         }
-                    } else {
+                    } else if (showUpdatingUi) {
                         if (ageIconEl) ageIconEl.className = prevIconClass;
                         if (ageTextElement) ageTextElement.textContent = prevText;
                     }
                 } catch (e) {
-                    if (ageIconEl) ageIconEl.className = prevIconClass;
-                    if (ageTextElement) ageTextElement.textContent = prevText;
+                    if (showUpdatingUi) {
+                        if (ageIconEl) ageIconEl.className = prevIconClass;
+                        if (ageTextElement) ageTextElement.textContent = prevText;
+                    }
                 }
             }
 
