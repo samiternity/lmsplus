@@ -215,7 +215,6 @@ def attendance():
         # If no cached data, try to scrape fresh data
         if not attendance_data:
             from app.services.lms_scraper_service import LMSScraperService
-            from app.utils.lms_logger import scraper_trace
             scraper = scraper_manager.get_scraper(active_account)
             with scraper_trace('attendance_cold_load', account_id=account_id, route='/attendance'):
                 with LMSScraperService._get_account_lock(account_id):
@@ -500,7 +499,6 @@ def attendance_summary(code):
         if not course:
             logger.debug(f"Course {code} missing in cached snapshot for {account_id}, fetching fresh from CMS...")
             from app.services.lms_scraper_service import LMSScraperService
-            from app.utils.lms_logger import scraper_trace
             with scraper_trace('attendance_summary_missing_course', account_id=account_id, route='/attendance/summary'):
                 with LMSScraperService._get_account_lock(account_id):
                     fresh_att = scraper.scrape_attendance(active_account.cms_username)

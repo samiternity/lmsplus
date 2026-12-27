@@ -262,6 +262,102 @@ class TestAttendanceRouteNoActiveAccount:
                 assert response.status_code == 200
 
 
+class TestAttendanceSummaryRoute:
+    """Regression tests for /attendance/<code>/summary route."""
+
+    @patch('app.routes.attendance.render_template', return_value='summary rendered')
+    @patch('app.routes.attendance.scraper_manager')
+    @patch('app.routes.attendance.data_manager')
+    def test_attendance_summary_with_cached_course_succeeds(
+        self, mock_data_manager, mock_scraper_manager, mock_render, client, mock_user
+    ):
+        """Cached course skips `if not course:` and must still bind module-level scraper_trace."""
+        import app.routes.attendance as attendance_mod
+
+        if hasattr(attendance_mod, '_summary_cache'):
+            attendance_mod._summary_cache.clear()
+
+        mock_data_manager.get_unified_dashboard.return_value = {
+            'attendance_snapshot': {
+                'courses': [{
+                    'code': 'ITC 412',
+                    'name': 'Information Security',
+                    'detail_url': 'https://cms.bahria.edu.pk/detail?id=1',
+                    'credit_hours': 3,
+                    'total_classes': 10,
+                    'attended_classes': 9,
+                    'absences': 1,
+                    'attendance_percentage': 90.0,
+                }],
+            },
+            'last_updated': '2026-12-27T09:00:00Z',
+        }
+        mock_scraper = Mock()
+        mock_scraper.scrape_attendance_summary.return_value = [
+            {'date': '2026-12-01', 'total_hours': '1', 'present_hours': '1', 'absent_hours': '0'}
+        ]
+        mock_scraper_manager.get_scraper.return_value = mock_scraper
+
+        with patch('flask_login.utils._get_user', return_value=mock_user):
+            with client.session_transaction() as sess:
+                sess['_user_id'] = 'test-user-id'
+                sess['authenticated_accounts'] = ['test-account-uuid']
+
+            response = client.get('/attendance/ITC%20412/summary', follow_redirects=False)
+
+        assert response.status_code == 200
+        assert response.get_data(as_text=True) == 'summary rendered'
+        mock_scraper.scrape_attendance_summary.assert_called_once()
+        mock_render.assert_called_once()
+        assert mock_render.call_args[0][0] == 'attendance_summary.html'
+
+    @patch('app.routes.attendance.render_template', return_value='summary rendered')
+    @patch('app.routes.attendance.scraper_manager')
+    @patch('app.routes.attendance.data_manager')
+    def test_attendance_summary_missing_course_refetches_and_succeeds(
+        self, mock_data_manager, mock_scraper_manager, mock_render, client, mock_user
+    ):
+        """Missing course in cached snapshot triggers CMS refetch and still renders summary."""
+        import app.routes.attendance as attendance_mod
+
+        if hasattr(attendance_mod, '_summary_cache'):
+            attendance_mod._summary_cache.clear()
+
+        mock_data_manager.get_unified_dashboard.return_value = {
+            'attendance_snapshot': {'courses': []},
+            'last_updated': '2026-12-27T09:00:00Z',
+        }
+        mock_scraper = Mock()
+        mock_scraper.scrape_attendance.return_value = {
+            'courses': [{
+                'code': 'AIC 203',
+                'name': 'Machine Learning',
+                'detail_url': 'https://cms.bahria.edu.pk/detail?id=2',
+                'credit_hours': 3,
+                'total_classes': 8,
+                'attended_classes': 8,
+                'absences': 0,
+                'attendance_percentage': 100.0,
+            }],
+            'last_updated': '2026-12-27T09:05:00Z',
+        }
+        mock_scraper.scrape_attendance_summary.return_value = [
+            {'date': '2026-12-01', 'total_hours': '1', 'present_hours': '1', 'absent_hours': '0'}
+        ]
+        mock_scraper_manager.get_scraper.return_value = mock_scraper
+
+        with patch('flask_login.utils._get_user', return_value=mock_user):
+            with client.session_transaction() as sess:
+                sess['_user_id'] = 'test-user-id'
+                sess['authenticated_accounts'] = ['test-account-uuid']
+
+            response = client.get('/attendance/AIC%20203/summary', follow_redirects=False)
+
+        assert response.status_code == 200
+        mock_scraper.scrape_attendance.assert_called_once()
+        mock_scraper.scrape_attendance_summary.assert_called_once()
+
+
 if __name__ == '__main__':
     # Run tests with pytest
     pytest.main([__file__, '-v', '--tb=short'])
