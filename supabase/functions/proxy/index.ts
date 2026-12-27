@@ -26,10 +26,12 @@ const CMS_ORIGIN = 'https://cms.bahria.edu.pk';
 
 class UpstreamDestinationError extends Error {
   status: number;
+  cmsRedirect: boolean;
 
-  constructor(status = 403) {
+  constructor(status = 403, cmsRedirect = false) {
     super('Upstream destination is not allowed.');
     this.status = status;
+    this.cmsRedirect = cmsRedirect;
   }
 }
 
@@ -68,7 +70,13 @@ async function fetchUpstream(input: string | Request, init?: RequestInit, lmsOnl
     destination = checkUpstreamUrl(location, lmsOnly, url);
   } catch {
     await response.body?.cancel().catch(() => {});
-    throw new UpstreamDestinationError(502);
+    let cmsRedirect = false;
+    if (lmsOnly) {
+      try {
+        cmsRedirect = checkUpstreamUrl(location, false, url).origin === CMS_ORIGIN;
+      } catch {}
+    }
+    throw new UpstreamDestinationError(502, cmsRedirect);
   }
 
   // Forward the canonical URL so downstream clients cannot reinterpret the raw header.
@@ -111,6 +119,56 @@ function isLmsDashboardLanding(urlStr: string): boolean {
   } catch {
     return false;
   }
+}
+
+function isCmsDashboardLanding(urlStr: string): boolean {
+  try {
+    const u = new URL(urlStr);
+    if (u.origin !== CMS_ORIGIN) return false;
+    const p = u.pathname.toLowerCase();
+    return p.endsWith('/sys/student/dashboard.aspx') && !p.includes('login.aspx') && !p.includes('logoff.aspx');
+  } catch {
+    return false;
+  }
+}
+
+function decodeOptionValue(raw: string): string {
+  const unescaped = String(raw || '').replace(/&amp;/g, '&').trim();
+  try {
+    return decodeURIComponent(unescaped);
+  } catch {
+    return unescaped;
+  }
+}
+
+function extractSelectOptions(html: string, selectId: string): Array<{ code: string; name: string }> {
+  const selectRe = new RegExp(`<select\\b[^>]*\\sid=(?:"${selectId}"|'${selectId}'|${selectId}(?=[\\s>]))[^>]*>([\\s\\S]*?)<\\/select>`, 'i');
+  const selectMatch = String(html || '').match(selectRe);
+  if (!selectMatch) return [];
+  const inner = selectMatch[1];
+  const options: Array<{ code: string; name: string }> = [];
+  const optRe = /<option([^>]*)>([\s\S]*?)<\/option>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = optRe.exec(inner)) !== null) {
+    const attrs = m[1] || '';
+    const valMatch = attrs.match(/(?:^|\s)value=(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+    const rawVal = valMatch ? (valMatch[1] ?? valMatch[2] ?? valMatch[3] ?? '') : '';
+    const code = decodeOptionValue(rawVal);
+    const name = (m[2] || '').replace(/<[^>]+>/g, ' ').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
+    const lowerName = name.toLowerCase();
+    if (!code || lowerName === 'select course' || lowerName === 'select semester') continue;
+    options.push({ code, name });
+  }
+  return options;
+}
+
+function isLmsAuthPage(urlStr: string, status: number, html: string): boolean {
+  const lowerUrl = String(urlStr || '').toLowerCase();
+  if (status === 401 || status === 403) return true;
+  if (lowerUrl.includes('login.php') || lowerUrl.includes('login.aspx') || lowerUrl.includes('auth.php')) return true;
+  const lowerHtml = String(html || '').toLowerCase();
+  if (lowerHtml.includes('tbenrollment') || lowerHtml.includes('please log in') || lowerHtml.includes('session expired')) return true;
+  return false;
 }
 
 async function getViewState(forceFresh = false): Promise<ViewStateCache & { fromCache?: boolean; hops?: number }> {
@@ -179,6 +237,21 @@ async function getViewState(forceFresh = false): Promise<ViewStateCache & { from
   return { ...cachedViewState, fromCache: false, hops: vsHops };
 }
 
+function isClearedSetCookie(cookieStr: string, val: string): boolean {
+  if (!val) return true;
+  const lower = String(cookieStr || '').toLowerCase();
+  if (/;\s*max-age\s*=\s*-?\d+(?:\s*;|$)/.test(lower)) {
+    const maxAgeMatch = lower.match(/;\s*max-age\s*=\s*(-?\d+)/);
+    if (maxAgeMatch && Number(maxAgeMatch[1]) <= 0) return true;
+  }
+  const expMatch = lower.match(/;\s*expires\s*=\s*([^;]+)/);
+  if (expMatch) {
+    const parsed = Date.parse(expMatch[1].trim());
+    if (Number.isFinite(parsed) && parsed <= Date.now()) return true;
+  }
+  return false;
+}
+
 function updateCookieMap(cookieMap: Map<string, string>, response: Response, allSetCookies: string[]) {
   let hopCookies: string[] = [];
   if (typeof response.headers.getSetCookie === 'function') {
@@ -192,11 +265,18 @@ function updateCookieMap(cookieMap: Map<string, string>, response: Response, all
   }
 
   if (hopCookies.length > 0) {
-    allSetCookies.push(...hopCookies);
     hopCookies.forEach(c => {
       const [keyVal] = c.split(';');
       const [k, ...vParts] = keyVal.split('=');
-      if (k && k.trim()) cookieMap.set(k.trim(), vParts.join('=').trim());
+      const name = k ? k.trim() : '';
+      const val = vParts.join('=').trim();
+      if (!name) return;
+      if (isClearedSetCookie(c, val)) {
+        cookieMap.delete(name);
+      } else {
+        cookieMap.set(name, val);
+        allSetCookies.push(c);
+      }
     });
   }
 }
@@ -212,6 +292,8 @@ const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 // ── MACRO HANDLER ─────────────────────────────────────────────────────────
 async function handleMacroRequest(payload: any): Promise<Response> {
   const macroStart = Date.now();
+  const debugHops = payload.debug_hops === true;
+  const skipCmsDashboard = payload.skip_cms_dashboard === true;
   const timing: Record<string, any> = {
     hops: 0,
     viewstate_ms: 0,
@@ -220,6 +302,16 @@ async function handleMacroRequest(payload: any): Promise<Response> {
     target_ms: 0,
     viewstate_cached: false,
     skipped_dashboard: false,
+    skipped_cms_dashboard: false,
+    retry_viewstate_reused: false,
+    ...(debugHops ? { hop_log: [] as any[] } : {}),
+  };
+  const recordHop = (method: string, urlStr: string, status: number, ms: number) => {
+    if (!debugHops) return;
+    try {
+      const p = new URL(urlStr).pathname;
+      timing.hop_log.push([method, p, status, Math.round(ms)]);
+    } catch {}
   };
   const action = payload.action;
   const username = payload.username;
@@ -230,7 +322,12 @@ async function handleMacroRequest(payload: any): Promise<Response> {
     ? Math.max(0, Math.min(500, Number(payload.jitter_ms)))
     : null;
 
-  if (!action || !username || !password) {
+  const hasWarmLmsPayload = action === "lms_all_assignments"
+    && payload.lms_cookies
+    && typeof payload.lms_cookies === "object"
+    && !Array.isArray(payload.lms_cookies);
+
+  if (!action || ((!username || !password) && !hasWarmLmsPayload)) {
     return new Response(JSON.stringify({ error: "Missing action, username, or password" }), {
       status: 400,
       headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" }
@@ -258,6 +355,7 @@ async function handleMacroRequest(payload: any): Promise<Response> {
     isRealBadPassword: boolean;
     hitLogoff: boolean;
     errorText: string;
+    retryViewState?: ViewStateCache | null;
   }
 
   // Helper for CMS Login
@@ -298,6 +396,7 @@ async function handleMacroRequest(payload: any): Promise<Response> {
       loginHeaders["Cookie"] = initialCookieHeader;
     }
 
+    const postT0 = Date.now();
     let loginRes = await fetchUpstream("https://cms.bahria.edu.pk/Logins/Student/Login.aspx", {
       method: "POST",
       headers: loginHeaders,
@@ -305,6 +404,7 @@ async function handleMacroRequest(payload: any): Promise<Response> {
       redirect: "manual"
     });
     timing.hops++;
+    recordHop("POST", "https://cms.bahria.edu.pk/Logins/Student/Login.aspx", loginRes.status, Date.now() - postT0);
 
     updateCookieMap(cookieMap, loginRes, allSetCookies);
     debugLogs.push(`POST Login status: ${loginRes.status}`);
@@ -315,13 +415,22 @@ async function handleMacroRequest(payload: any): Promise<Response> {
     while (loginRes.status >= 300 && loginRes.status < 400 && hops < 5) {
       const loc = loginRes.headers.get("Location");
       if (!loc) break;
+      await loginRes.body?.cancel().catch(() => {});
       const nextUrl = new URL(loc, curUrl).toString();
       if (nextUrl.toLowerCase().includes("logoff.aspx")) {
         hitLogoff = true;
       }
+
+      if (skipCmsDashboard && !hitLogoff && cookieMap.size > 0 && isCmsDashboardLanding(nextUrl)) {
+        timing.skipped_cms_dashboard = true;
+        timing.login_ms += Date.now() - loginT0;
+        return { success: true, finalUrl: nextUrl, isRealBadPassword: false, hitLogoff: false, errorText: "", retryViewState: null };
+      }
+
       const prevUrl = curUrl;
       curUrl = nextUrl;
 
+      const hopT0 = Date.now();
       loginRes = await fetchUpstream(curUrl, {
         method: "GET",
         headers: {
@@ -332,6 +441,7 @@ async function handleMacroRequest(payload: any): Promise<Response> {
         redirect: "manual"
       });
       timing.hops++;
+      recordHop("GET", curUrl, loginRes.status, Date.now() - hopT0);
       updateCookieMap(cookieMap, loginRes, allSetCookies);
       hops++;
     }
@@ -340,11 +450,12 @@ async function handleMacroRequest(payload: any): Promise<Response> {
     const isLogin = curUrl.toLowerCase().includes("login.aspx");
     if (!isLogin && loginRes.status === 200) {
       await loginRes.body?.cancel().catch(() => {});
-      return { success: true, finalUrl: curUrl, isRealBadPassword: false, hitLogoff, errorText: "" };
+      return { success: true, finalUrl: curUrl, isRealBadPassword: false, hitLogoff, errorText: "", retryViewState: null };
     }
 
     let isRealBadPassword = false;
     let errorText = "";
+    let retryViewState: ViewStateCache | null = null;
     try {
       const html = await loginRes.text();
       const msgMatch = html.match(/id=["']ctl00_BodyPH_lblMsg["'][^>]*>([\s\S]*?)<\/span>/i);
@@ -363,7 +474,22 @@ async function handleMacroRequest(payload: any): Promise<Response> {
           errorText = "Invalid credentials";
         }
       }
-    } catch (e) {
+      if (!isRealBadPassword && isLogin) {
+        const rVs = extractHiddenField(html, "__VIEWSTATE");
+        const rGen = extractHiddenField(html, "__VIEWSTATEGENERATOR");
+        const rEv = extractHiddenField(html, "__EVENTVALIDATION");
+        if (rVs && rGen && rEv) {
+          const retryCookies = Array.from(cookieMap.entries()).map(([k, v]) => `${k}=${v}`);
+          retryViewState = {
+            viewState: rVs,
+            viewStateGen: rGen,
+            eventValidation: rEv,
+            initialCookies: retryCookies,
+            timestamp: Date.now()
+          };
+        }
+      }
+    } catch (_e) {
     }
 
     return {
@@ -371,58 +497,452 @@ async function handleMacroRequest(payload: any): Promise<Response> {
       isRealBadPassword,
       hitLogoff,
       errorText,
-      finalUrl: curUrl
+      finalUrl: curUrl,
+      retryViewState
     };
   }
 
-  // 1. Get ViewState & perform login
-  const useCachedVs = payload.use_cached_viewstate === true;
-  const vsT0 = Date.now();
-  let vs = await getViewState(!useCachedVs);
-  timing.viewstate_ms += Date.now() - vsT0;
-  timing.viewstate_cached = Boolean(vs.fromCache);
-  if (!vs.fromCache) timing.hops += vs.hops || 1;
-  let loginResult = await attemptLogin(vs, Boolean(vs.fromCache));
+  async function ensureCmsLoggedIn(): Promise<{ loginResult?: LoginAttemptResult; errorResponse?: Response }> {
+    if (!username || !password) {
+      return {
+        errorResponse: new Response(JSON.stringify({
+          success: false,
+          error_code: "MISSING_CREDENTIALS",
+          error: "Missing username or password for CMS login",
+          debug: debugLogs
+        }), {
+          status: 401,
+          headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" }
+        })
+      };
+    }
 
-  // If initial attempt failed due to session drop (not a verified bad password), retry once with fresh ViewState
-  if (!loginResult.success && !loginResult.isRealBadPassword) {
-    debugLogs.push("CMS dropped session during login, retrying once with fresh ViewState...");
-    const vsRetryT0 = Date.now();
-    vs = await getViewState(true);
-    timing.viewstate_ms += Date.now() - vsRetryT0;
-    timing.viewstate_cached = false;
-    timing.hops += vs.hops || 1;
-    loginResult = await attemptLogin(vs, false);
+    // 1. Get ViewState & perform login
+    const useCachedVs = payload.use_cached_viewstate === true;
+    const vsT0 = Date.now();
+    let vs = await getViewState(!useCachedVs);
+    const vsElapsed = Date.now() - vsT0;
+    timing.viewstate_ms += vsElapsed;
+    timing.viewstate_cached = Boolean(vs.fromCache);
+    if (!vs.fromCache) {
+      timing.hops += vs.hops || 1;
+      recordHop("GET", "https://cms.bahria.edu.pk/Logins/Student/Login.aspx", 200, vsElapsed);
+    }
+    let loginResult = await attemptLogin(vs, Boolean(vs.fromCache));
+
+    // If initial attempt failed due to session drop (not a verified bad password), retry once
+    if (!loginResult.success && !loginResult.isRealBadPassword) {
+      if (loginResult.retryViewState) {
+        debugLogs.push("CMS dropped session during login, retrying immediately with ViewState from returned Login.aspx...");
+        vs = loginResult.retryViewState;
+        timing.retry_viewstate_reused = true;
+        timing.viewstate_cached = false;
+      } else {
+        debugLogs.push("CMS dropped session during login, retrying once with fresh ViewState...");
+        const vsRetryT0 = Date.now();
+        vs = await getViewState(true);
+        const vsRetryElapsed = Date.now() - vsRetryT0;
+        timing.viewstate_ms += vsRetryElapsed;
+        timing.viewstate_cached = false;
+        timing.hops += vs.hops || 1;
+        recordHop("GET", "https://cms.bahria.edu.pk/Logins/Student/Login.aspx", 200, vsRetryElapsed);
+      }
+      loginResult = await attemptLogin(vs, false);
+    }
+
+    if (!loginResult.success) {
+      if (loginResult.isRealBadPassword) {
+        return {
+          errorResponse: new Response(JSON.stringify({
+            success: false,
+            error_code: "REAL_BAD_PASSWORD",
+            error: loginResult.errorText || "Invalid credentials. Please check your CMS username and password.",
+            debug: debugLogs
+          }), {
+            status: 401,
+            headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" }
+          })
+        };
+      }
+
+      return {
+        errorResponse: new Response(JSON.stringify({
+          success: false,
+          error_code: "SESSION_LOST",
+          error: "CMS session dropped by server (Logoff.aspx or IP jitter)",
+          debug: debugLogs
+        }), {
+          status: 502,
+          headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" }
+        })
+      };
+    }
+
+    return { loginResult };
   }
 
-  if (!loginResult.success) {
-    if (loginResult.isRealBadPassword) {
+  async function runLmsGateway(refererUrl: string, skipDashboardBody: boolean) {
+    const gwT0 = Date.now();
+    let gwUrl = "https://cms.bahria.edu.pk/Sys/Common/GoToLMS.aspx";
+    let gwRes = await fetchUpstream(gwUrl, {
+      method: "GET",
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Referer": refererUrl,
+        "Cookie": buildCookieHeader(cookieMap)
+      },
+      redirect: "manual"
+    });
+    timing.hops++;
+    recordHop("GET", gwUrl, gwRes.status, Date.now() - gwT0);
+
+    updateCookieMap(cookieMap, gwRes, allSetCookies);
+    let hops = 0;
+    let skippedDashboard = false;
+    while (gwRes.status >= 300 && gwRes.status < 400 && hops < 10) {
+      const loc = gwRes.headers.get("Location");
+      if (!loc) break;
+      await gwRes.body?.cancel().catch(() => {});
+      const nextUrl = new URL(loc, gwUrl).toString();
+      const prevUrl = gwUrl;
+      gwUrl = nextUrl;
+
+      if (skipDashboardBody &&
+          hasPhpSessionCookie(cookieMap) &&
+          isLmsDashboardLanding(gwUrl)) {
+        skippedDashboard = true;
+        timing.skipped_dashboard = true;
+        break;
+      }
+
+      const hopT0 = Date.now();
+      gwRes = await fetchUpstream(gwUrl, {
+        method: "GET",
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+          "Referer": prevUrl,
+          "Cookie": buildCookieHeader(cookieMap)
+        },
+        redirect: "manual"
+      });
+      timing.hops++;
+      recordHop("GET", gwUrl, gwRes.status, Date.now() - hopT0);
+      updateCookieMap(cookieMap, gwRes, allSetCookies);
+      hops++;
+    }
+    timing.gateway_ms += Date.now() - gwT0;
+
+    const html = skippedDashboard ? "" : await gwRes.text();
+    const finalUrl = gwUrl;
+    const isSurveyBlocked = finalUrl.toLowerCase().includes("qualityassurance") ||
+      finalUrl.toLowerCase().includes("survey") ||
+      html.includes("QualityAssuranceSurveys") ||
+      html.includes("Surveys (Pending)") ||
+      html.includes("Complete/evaluate the surveys first");
+    const hitLogin = finalUrl.toLowerCase().includes("login.aspx");
+    return {
+      ok: !hitLogin && !isSurveyBlocked,
+      hitLogin,
+      surveyBlocked: isSurveyBlocked,
+      finalUrl,
+      html,
+    };
+  }
+
+  async function fetchLmsTarget(targetUrl: string, refererUrl = `${LMS_ORIGIN}/Student/`, opts: { mutateSharedCookies?: boolean } = {}) {
+    const mutateSharedCookies = opts.mutateSharedCookies !== false;
+    const localCookieMap = new Map(cookieMap);
+    const localSetCookies: string[] = [];
+    let curUrl = checkUpstreamUrl(targetUrl, true).href;
+    let curReferer = refererUrl;
+    let res: Response;
+    const reqT0 = Date.now();
+    try {
+      res = await fetchUpstream(curUrl, {
+        method: "GET",
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Referer": curReferer,
+          "Cookie": buildCookieHeader(localCookieMap)
+        },
+        redirect: "manual"
+      }, true);
+    } catch (err) {
+      if (err instanceof UpstreamDestinationError && err.cmsRedirect) {
+        return { status: 401, html: "", finalUrl: curUrl, requiresAuth: true, contentType: "text/html; charset=utf-8" };
+      }
+      throw err;
+    }
+    timing.hops++;
+    recordHop("GET", curUrl, res.status, Date.now() - reqT0);
+    updateCookieMap(localCookieMap, res, localSetCookies);
+
+    let tHops = 0;
+    while (res.status >= 300 && res.status < 400 && tHops < 5) {
+      const loc = res.headers.get("Location");
+      if (!loc) break;
+      await res.body?.cancel().catch(() => {});
+      curReferer = curUrl;
+      try {
+        curUrl = checkUpstreamUrl(loc, true, new URL(curUrl)).href;
+      } catch (err) {
+        if (err instanceof UpstreamDestinationError && err.cmsRedirect) {
+          return { status: 401, html: "", finalUrl: curUrl, requiresAuth: true, contentType: "text/html; charset=utf-8" };
+        }
+        throw err;
+      }
+      const hopT0 = Date.now();
+      try {
+        res = await fetchUpstream(curUrl, {
+          method: "GET",
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Referer": curReferer,
+            "Cookie": buildCookieHeader(localCookieMap)
+          },
+          redirect: "manual"
+        }, true);
+      } catch (err) {
+        if (err instanceof UpstreamDestinationError && err.cmsRedirect) {
+          return { status: 401, html: "", finalUrl: curUrl, requiresAuth: true, contentType: "text/html; charset=utf-8" };
+        }
+        throw err;
+      }
+      timing.hops++;
+      recordHop("GET", curUrl, res.status, Date.now() - hopT0);
+      updateCookieMap(localCookieMap, res, localSetCookies);
+      tHops++;
+    }
+
+    const html = await res.text();
+    const requiresAuth = isLmsAuthPage(curUrl, res.status, html);
+    if (mutateSharedCookies && res.status === 200 && !requiresAuth && localSetCookies.length > 0) {
+      allSetCookies.push(...localSetCookies);
+      for (const [k, v] of localCookieMap.entries()) {
+        cookieMap.set(k, v);
+      }
+    }
+    return {
+      status: res.status,
+      html,
+      finalUrl: curUrl,
+      requiresAuth,
+      contentType: res.headers.get("Content-Type") || "text/html; charset=utf-8",
+    };
+  }
+
+  // ── ACTION: LMS_ALL_ASSIGNMENTS (Single-Shot Warm/Cold Multi-Course Fetch) ──
+  if (action === "lms_all_assignments") {
+    const assignmentsBase = `${LMS_ORIGIN}/Student/Assignments.php`;
+    let usedWarmLms = false;
+    let optionsRes: { status: number; html: string; finalUrl: string; requiresAuth: boolean; contentType: string } | null = null;
+
+    if (hasWarmLmsPayload) {
+      for (const [k, v] of Object.entries(payload.lms_cookies)) {
+        if (/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(k) && typeof v === "string" && v && !/[\r\n;]/.test(v)) {
+          cookieMap.set(k, v);
+        }
+      }
+      if (hasPhpSessionCookie(cookieMap)) {
+        const warmT0 = Date.now();
+        let probe: { status: number; html: string; finalUrl: string; requiresAuth: boolean; contentType: string } | null = null;
+        try {
+          probe = await fetchLmsTarget(assignmentsBase);
+        } catch (probeErr: any) {
+          debugLogs.push(`Warm LMS options probe failed, falling back to cold login: ${probeErr?.message || probeErr}`);
+        }
+        timing.target_ms += Date.now() - warmT0;
+        const probeSemesters = probe ? extractSelectOptions(probe.html, "semesterId") : [];
+        if (probe && probe.status === 200 && !probe.requiresAuth && probeSemesters.length > 0) {
+          usedWarmLms = true;
+          optionsRes = probe;
+        } else {
+          cookieMap.clear();
+          allSetCookies.length = 0;
+        }
+      }
+    }
+
+    if (!usedWarmLms) {
+      const auth = await ensureCmsLoggedIn();
+      if (auth.errorResponse) return auth.errorResponse;
+      const gw = await runLmsGateway(auth.loginResult!.finalUrl, true);
+      if (gw.hitLogin) {
+        return new Response(JSON.stringify({
+          success: false,
+          error: "Gateway redirected back to login page",
+          finalUrl: gw.finalUrl,
+          debug: debugLogs
+        }), {
+          status: 403,
+          headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" }
+        });
+      }
+      if (gw.surveyBlocked) {
+        timing.total_ms = Date.now() - macroStart;
+        return new Response(JSON.stringify({
+          success: false,
+          survey_blocked: true,
+          finalUrl: gw.finalUrl,
+          message: "CMS mandatory surveys pending before LMS access",
+          debug: debugLogs
+        }), {
+          status: 409,
+          headers: {
+            "Content-Type": "application/json",
+            "Access-Control-Allow-Origin": "*",
+            "X-Proxy-Set-Cookie": allSetCookies.join("|||"),
+            "X-Final-Url": gw.finalUrl,
+            "X-CMS-Survey-Blocked": "true",
+            ...buildEdgeTimingHeaders(timing),
+          }
+        });
+      }
+      const optT0 = Date.now();
+      optionsRes = await fetchLmsTarget(assignmentsBase);
+      timing.target_ms += Date.now() - optT0;
+    }
+
+    if (!optionsRes || optionsRes.status !== 200 || optionsRes.requiresAuth) {
+      timing.total_ms = Date.now() - macroStart;
       return new Response(JSON.stringify({
         success: false,
-        error_code: "REAL_BAD_PASSWORD",
-        error: loginResult.errorText || "Invalid credentials. Please check your CMS username and password.",
+        error_code: "LMS_AUTH_REQUIRED",
+        error: "Unable to load LMS assignments options",
         debug: debugLogs
       }), {
         status: 401,
-        headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" }
+        headers: {
+          "Content-Type": "application/json",
+          "Access-Control-Allow-Origin": "*",
+          ...buildEdgeTimingHeaders(timing),
+        }
       });
     }
 
+    const semesters = extractSelectOptions(optionsRes.html, "semesterId");
+    const courses = extractSelectOptions(optionsRes.html, "courseId").slice(0, 25);
+    const latestSemester = semesters.length > 0 ? semesters[0].code : "";
+
+    let concurrency = Math.max(1, Math.min(3, Number(payload.concurrency) || 3));
+    const staggerMs = payload.stagger_ms !== undefined && Number.isFinite(Number(payload.stagger_ms))
+      ? Math.max(0, Math.min(300, Number(payload.stagger_ms)))
+      : 75;
+    const retryBackoffMs = payload.retry_backoff_ms !== undefined && Number.isFinite(Number(payload.retry_backoff_ms))
+      ? Math.max(0, Math.min(1000, Number(payload.retry_backoff_ms)))
+      : 250;
+
+    const coursesHtml: Record<string, any> = {};
+    let cursor = 0;
+    let activeFetches = 0;
+    let downgraded = false;
+    let courseRetries = 0;
+
+    const fetchOneCourse = async (course: { code: string; name: string }) => {
+      const target = new URL(assignmentsBase);
+      if (latestSemester) target.searchParams.set("s", latestSemester);
+      target.searchParams.set("oc", course.code);
+      let lastRes: { status: number; html: string; finalUrl: string; requiresAuth: boolean; contentType: string } | null = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        while (activeFetches >= concurrency) {
+          await sleep(15);
+        }
+        activeFetches++;
+        try {
+          lastRes = await fetchLmsTarget(target.href, assignmentsBase, { mutateSharedCookies: false });
+        } catch (fetchErr: any) {
+          debugLogs.push(`Course fetch error for ${course.code} (attempt ${attempt + 1}): ${fetchErr?.message || fetchErr}`);
+          lastRes = { status: 502, html: "", finalUrl: target.href, requiresAuth: false, contentType: "text/html; charset=utf-8" };
+        } finally {
+          activeFetches--;
+        }
+        const degraded = lastRes.status === 429 || lastRes.status >= 500 || lastRes.requiresAuth || !lastRes.html || lastRes.html.trim().length < 50;
+        if (!degraded) {
+          return {
+            ok: true,
+            code: course.code,
+            name: course.name,
+            status: lastRes.status,
+            final_url: lastRes.finalUrl,
+            html: lastRes.html,
+          };
+        }
+        if (concurrency > 1) {
+          concurrency = 1;
+          downgraded = true;
+        }
+        if (attempt === 0) {
+          courseRetries++;
+          if (retryBackoffMs > 0) await sleep(retryBackoffMs);
+        }
+      }
+      return {
+        ok: false,
+        code: course.code,
+        name: course.name,
+        status: lastRes ? lastRes.status : 502,
+        final_url: lastRes ? lastRes.finalUrl : target.href,
+        html: lastRes ? lastRes.html : "",
+        requires_auth: Boolean(lastRes && lastRes.requiresAuth),
+      };
+    };
+
+    const workerCount = Math.min(concurrency, Math.max(1, courses.length));
+    const coursesPoolT0 = Date.now();
+    await Promise.all(Array.from({ length: workerCount }, async (_, workerIdx) => {
+      if (workerIdx > 0 && staggerMs > 0) {
+        await sleep(staggerMs * workerIdx);
+      }
+      while (true) {
+        const idx = cursor++;
+        if (idx >= courses.length) break;
+        const course = courses[idx];
+        coursesHtml[course.code] = await fetchOneCourse(course);
+      }
+    }));
+    timing.target_ms += Date.now() - coursesPoolT0;
+
+    timing.used_warm_lms = usedWarmLms;
+    timing.course_count = courses.length;
+    timing.downgraded_concurrency = downgraded;
+    timing.course_retries = courseRetries;
+    timing.total_ms = Date.now() - macroStart;
+
+    const serializedCookies = allSetCookies.length > 0
+      ? allSetCookies.join("|||")
+      : Array.from(cookieMap.entries()).map(([k, v]) => `${k}=${v}`).join("|||");
+
     return new Response(JSON.stringify({
-      success: false,
-      error_code: "SESSION_LOST",
-      error: "CMS session dropped by server (Logoff.aspx or IP jitter)",
-      debug: debugLogs
+      success: true,
+      used_warm_lms: usedWarmLms,
+      semester_code: latestSemester,
+      options_html: optionsRes.html,
+      courses_html: coursesHtml,
+      cookies: serializedCookies,
+      debug: debugLogs,
     }), {
-      status: 502,
-      headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" }
+      status: 200,
+      headers: {
+        "Content-Type": "application/json",
+        "Access-Control-Allow-Origin": "*",
+        ...(serializedCookies ? { "X-Proxy-Set-Cookie": serializedCookies } : {}),
+        ...buildEdgeTimingHeaders(timing),
+      }
     });
   }
 
+  const authCheck = await ensureCmsLoggedIn();
+  if (authCheck.errorResponse) return authCheck.errorResponse;
+  const loginResult = authCheck.loginResult!;
+
   // Helper for sequential page fetches with session-loss check
   async function fetchPage(targetUrl: string, refererUrl: string): Promise<{ html: string | null; finalUrl: string; status: number; error?: string }> {
+    const pageT0 = Date.now();
     let curUrl = targetUrl;
     let curReferer = refererUrl;
+    const reqT0 = Date.now();
     let res = await fetchUpstream(curUrl, {
       method: "GET",
       headers: {
@@ -432,14 +952,18 @@ async function handleMacroRequest(payload: any): Promise<Response> {
       },
       redirect: "manual"
     });
+    timing.hops++;
+    recordHop("GET", curUrl, res.status, Date.now() - reqT0);
     updateCookieMap(cookieMap, res, allSetCookies);
     let hops = 0;
     while (res.status >= 300 && res.status < 400 && hops < 5) {
       const loc = res.headers.get("Location");
       if (!loc) break;
+      await res.body?.cancel().catch(() => {});
       const nextUrl = new URL(loc, curUrl).toString();
       curReferer = curUrl;
       curUrl = nextUrl;
+      const hopT0 = Date.now();
       res = await fetchUpstream(curUrl, {
         method: "GET",
         headers: {
@@ -449,14 +973,18 @@ async function handleMacroRequest(payload: any): Promise<Response> {
         },
         redirect: "manual"
       });
+      timing.hops++;
+      recordHop("GET", curUrl, res.status, Date.now() - hopT0);
       updateCookieMap(cookieMap, res, allSetCookies);
       hops++;
     }
 
     if (curUrl.toLowerCase().includes("login.aspx")) {
+      timing.target_ms += Date.now() - pageT0;
       return { html: null, finalUrl: curUrl, status: res.status, error: "SESSION_LOST" };
     }
     const text = await res.text();
+    timing.target_ms += Date.now() - pageT0;
     if (text.includes("tbEnrollment")) {
       return { html: null, finalUrl: curUrl, status: res.status, error: "SESSION_LOST" };
     }
@@ -484,7 +1012,7 @@ async function handleMacroRequest(payload: any): Promise<Response> {
       });
     }
     htmlData.profile = profRes.html;
-    await sleep(250);
+    if ((jitterMs ?? 50) > 0) await sleep(jitterMs ?? 50);
 
     // 2. Timetable
     debugLogs.push("Fetching timetable...");
@@ -496,7 +1024,7 @@ async function handleMacroRequest(payload: any): Promise<Response> {
       });
     }
     htmlData.timetable = ttRes.html;
-    await sleep(250);
+    if ((jitterMs ?? 50) > 0) await sleep(jitterMs ?? 50);
 
     // 3. Attendance
     debugLogs.push("Fetching attendance...");
@@ -508,7 +1036,7 @@ async function handleMacroRequest(payload: any): Promise<Response> {
       });
     }
     htmlData.attendance = attRes.html;
-    await sleep(250);
+    if ((jitterMs ?? 50) > 0) await sleep(jitterMs ?? 50);
 
     // 4. Community Services
     let cspRes: { html: string | null; finalUrl: string; status: number; error?: string } | null = null;
@@ -525,7 +1053,7 @@ async function handleMacroRequest(payload: any): Promise<Response> {
         });
       }
       htmlData.community_service = cspRes.html;
-      await sleep(250);
+      if ((jitterMs ?? 50) > 0) await sleep(jitterMs ?? 50);
     }
 
     // 5. GPA / Exam Result
@@ -540,11 +1068,25 @@ async function handleMacroRequest(payload: any): Promise<Response> {
     }
     htmlData.gpa = gpaRes.html;
 
+    let lmsSessionEstablished = false;
+    let surveyBlocked = false;
+    if (payload.include_lms_gateway === true) {
+      try {
+        const gw = await runLmsGateway(gpaRes.finalUrl || loginResult.finalUrl, true);
+        lmsSessionEstablished = Boolean(gw.ok && hasPhpSessionCookie(cookieMap));
+        surveyBlocked = Boolean(gw.surveyBlocked);
+      } catch (gwErr: any) {
+        debugLogs.push(`Optional full_sync LMS gateway skipped: ${gwErr?.message || gwErr}`);
+      }
+    }
+
     timing.total_ms = Date.now() - macroStart;
     return new Response(JSON.stringify({
       success: true,
       html: htmlData,
       cookies: allSetCookies.join("|||"),
+      lms_session_established: lmsSessionEstablished,
+      survey_blocked: surveyBlocked,
       debug: debugLogs
     }), {
       status: 200,
@@ -746,7 +1288,7 @@ async function handleMacroRequest(payload: any): Promise<Response> {
       }
     }
 
-    await sleep(200);
+    if ((jitterMs ?? 200) > 0) await sleep(jitterMs ?? 200);
     const summaryRes = await fetchPage(fullSummaryUrl, "https://cms.bahria.edu.pk/Sys/Student/ClassAttendance/StudentWiseAttendance.aspx");
     if (summaryRes.error === "SESSION_LOST" || !summaryRes.html) {
       return new Response(JSON.stringify({
@@ -769,68 +1311,27 @@ async function handleMacroRequest(payload: any): Promise<Response> {
       });
     }
 
+    timing.total_ms = Date.now() - macroStart;
     return new Response(summaryRes.html, {
       status: 200,
       headers: {
         "Content-Type": "text/html; charset=utf-8",
         "Access-Control-Allow-Origin": "*",
         "X-Proxy-Set-Cookie": allSetCookies.join("|||"),
+        ...buildEdgeTimingHeaders(timing),
       }
     });
 
   } else if (action === "lms_gateway" || action === "lms_fetch") {
     debugLogs.push(`Accessing GoToLMS gateway (${action})...`);
-    const gwT0 = Date.now();
-    let gwUrl = "https://cms.bahria.edu.pk/Sys/Common/GoToLMS.aspx";
-    let gwRes = await fetchUpstream(gwUrl, {
-      method: "GET",
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Referer": loginResult.finalUrl,
-        "Cookie": buildCookieHeader(cookieMap)
-      },
-      redirect: "manual"
-    });
-    timing.hops++;
+    const gw = await runLmsGateway(
+      loginResult.finalUrl,
+      action === "lms_fetch" || payload.skip_dashboard_body === true
+    );
+    const html = gw.html;
+    const finalUrl = gw.finalUrl;
 
-    updateCookieMap(cookieMap, gwRes, allSetCookies);
-    let hops = 0;
-    let skippedDashboard = false;
-    while (gwRes.status >= 300 && gwRes.status < 400 && hops < 10) {
-      const loc = gwRes.headers.get("Location");
-      if (!loc) break;
-      await gwRes.body?.cancel().catch(() => {});
-      const nextUrl = new URL(loc, gwUrl).toString();
-      const prevUrl = gwUrl;
-      gwUrl = nextUrl;
-
-      if ((action === "lms_fetch" || payload.skip_dashboard_body === true) &&
-          hasPhpSessionCookie(cookieMap) &&
-          isLmsDashboardLanding(gwUrl)) {
-        skippedDashboard = true;
-        timing.skipped_dashboard = true;
-        break;
-      }
-
-      gwRes = await fetchUpstream(gwUrl, {
-        method: "GET",
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-          "Referer": prevUrl,
-          "Cookie": buildCookieHeader(cookieMap)
-        },
-        redirect: "manual"
-      });
-      timing.hops++;
-      updateCookieMap(cookieMap, gwRes, allSetCookies);
-      hops++;
-    }
-    timing.gateway_ms = Date.now() - gwT0;
-
-    const html = skippedDashboard ? "" : await gwRes.text();
-    const finalUrl = gwUrl;
-
-    if (finalUrl.toLowerCase().includes("login.aspx")) {
+    if (gw.hitLogin) {
       return new Response(JSON.stringify({
         error: "Gateway redirected back to login page",
         finalUrl: finalUrl,
@@ -841,13 +1342,7 @@ async function handleMacroRequest(payload: any): Promise<Response> {
       });
     }
 
-    const isSurveyBlocked = finalUrl.toLowerCase().includes("qualityassurance") ||
-      finalUrl.toLowerCase().includes("survey") ||
-      html.includes("QualityAssuranceSurveys") ||
-      html.includes("Surveys (Pending)") ||
-      html.includes("Complete/evaluate the surveys first");
-
-    if (isSurveyBlocked) {
+    if (gw.surveyBlocked) {
       timing.total_ms = Date.now() - macroStart;
       return new Response(JSON.stringify({
         success: false,
@@ -870,54 +1365,17 @@ async function handleMacroRequest(payload: any): Promise<Response> {
 
     if (action === "lms_fetch" && checkedLmsFetchTarget) {
       const targetT0 = Date.now();
-      let targetCurUrl = checkedLmsFetchTarget;
-      let targetReferer = `${LMS_ORIGIN}/Student/`;
-      let targetRes = await fetchUpstream(targetCurUrl, {
-        method: "GET",
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-          "Referer": targetReferer,
-          "Cookie": buildCookieHeader(cookieMap)
-        },
-        redirect: "manual"
-      }, true);
-      timing.hops++;
-      updateCookieMap(cookieMap, targetRes, allSetCookies);
-
-      let tHops = 0;
-      while (targetRes.status >= 300 && targetRes.status < 400 && tHops < 5) {
-        const loc = targetRes.headers.get("Location");
-        if (!loc) break;
-        await targetRes.body?.cancel().catch(() => {});
-        targetReferer = targetCurUrl;
-        targetCurUrl = checkUpstreamUrl(loc, true, new URL(targetCurUrl)).href;
-        targetRes = await fetchUpstream(targetCurUrl, {
-          method: "GET",
-          headers: {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Referer": targetReferer,
-            "Cookie": buildCookieHeader(cookieMap)
-          },
-          redirect: "manual"
-        }, true);
-        timing.hops++;
-        updateCookieMap(cookieMap, targetRes, allSetCookies);
-        tHops++;
-      }
-
-      const targetHtml = await targetRes.text();
+      const targetRes = await fetchLmsTarget(checkedLmsFetchTarget);
       timing.target_ms = Date.now() - targetT0;
       timing.total_ms = Date.now() - macroStart;
 
-      return new Response(targetHtml, {
+      return new Response(targetRes.html, {
         status: targetRes.status,
         headers: {
-          "Content-Type": targetRes.headers.get("Content-Type") || "text/html; charset=utf-8",
+          "Content-Type": targetRes.contentType,
           "Access-Control-Allow-Origin": "*",
           "X-Proxy-Set-Cookie": allSetCookies.join("|||"),
-          "X-Final-Url": targetCurUrl,
+          "X-Final-Url": targetRes.finalUrl,
           ...buildEdgeTimingHeaders(timing),
         }
       });

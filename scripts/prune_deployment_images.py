@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
+import os
 import re
 import subprocess
 import sys
@@ -16,7 +17,7 @@ TARGETS = {
     "testing": ("unitrack-testing", "university-portal-test"),
     "production": ("unitrack-61e76", "university-portal"),
 }
-REGION = "us-central1"
+REGION = os.environ.get("CLOUD_RUN_REGION", "asia-south1")
 REPOSITORY = "cloud-run-source-deploy"
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 INDEX_TYPES = {

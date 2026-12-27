@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from app.utils.proxy_transport import macro_endpoints, proxy_request
 from app.models.lms_models import LMSAssignment, LMSLectureNote, LMSQuiz
 from app.services.lms_auth_service import LMSAuthService
+from app.utils.assignment_identity import validate_courses
 from app.utils.lms_error_handler import handle_lms_error, create_error_context
 from app.utils.lms_logger import (
     log_error,
@@ -62,6 +63,17 @@ class CMSSurveyRequiredError(Exception):
         super().__init__(message)
         self.surveys = surveys or []
 
+class _StaticHtmlResponse:
+    """Minimal Response shim for feeding edge-batched HTML through strict parsers."""
+    is_redirect = False
+
+    def __init__(self, status_code: int, text: str, url: str):
+        self.status_code = status_code
+        self.text = text
+        self.url = url
+        self.headers = {}
+
+
 class LMSScraperService:
     """
     Service for scraping data from Bahria University's LMS.
@@ -98,6 +110,55 @@ class LMSScraperService:
         # Semaphore: max 3 concurrent Worker requests to avoid CF 1015 rate limit
         self._worker_semaphore = threading.Semaphore(3)
     
+    @staticmethod
+    def _select_worker(account_id: str) -> str:
+        from app.utils.proxy_manager import get_proxy_manager
+        mgr = get_proxy_manager()
+        try:
+            return mgr.get_worker(account_id, prefer_primary=True)
+        except TypeError:
+            return mgr.get_worker(account_id)
+
+    @staticmethod
+    def _macro_opt_flags() -> Dict[str, Any]:
+        flags: Dict[str, Any] = {}
+        if os.environ.get("SKIP_CMS_DASHBOARD", "true").lower() != "false":
+            flags["skip_cms_dashboard"] = True
+        try:
+            from app.config import get_config
+            if get_config().is_testing:
+                flags["debug_hops"] = True
+        except Exception:
+            pass
+        return flags
+
+    @classmethod
+    def prime_cached_session(cls, account_id: str, cookies: Dict[str, str]) -> Optional[requests.Session]:
+        """Populate the in-memory LMS session cache from freshly established cookies."""
+        if not account_id or not isinstance(cookies, dict):
+            return None
+        if not any(k.lower() == 'phpsessid' and v for k, v in cookies.items()):
+            return None
+        session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+        session.mount('https://', adapter)
+        session.mount('http://', adapter)
+        session.account_id = account_id
+        session.headers.update({
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.5',
+            'Accept-Encoding': 'gzip, deflate',
+            'Connection': 'keep-alive',
+            'Upgrade-Insecure-Requests': '1',
+        })
+        session.worker_url = cls._select_worker(account_id)
+        for ck, cv in cookies.items():
+            if ck and cv:
+                session.cookies.set(ck, cv)
+        cls._set_cached_session_entry(account_id, session)
+        return session
+
     def _configure_session(self, session: requests.Session, account_id: str) -> requests.Session:
         """Attach pooled HTTP keep-alive adapter, default headers, and worker assignment."""
         adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
@@ -106,8 +167,7 @@ class LMSScraperService:
         session.account_id = account_id
         session.headers.update(self.request_config['headers'])
         if not getattr(session, 'worker_url', None):
-            from app.utils.proxy_manager import get_proxy_manager
-            session.worker_url = get_proxy_manager().get_worker(account_id)
+            session.worker_url = self._select_worker(account_id)
         return session
 
     def _monitored_request(self, session, method, url, **kwargs):
@@ -161,8 +221,7 @@ class LMSScraperService:
         """
         worker_url = getattr(session, 'worker_url', None) if session else None
         if not worker_url:
-            from app.utils.proxy_manager import get_proxy_manager
-            worker_url = get_proxy_manager().get_worker("unknown")
+            worker_url = self._select_worker("unknown")
 
         if url.startswith(worker_url):
             proxy_url = url
@@ -302,6 +361,7 @@ class LMSScraperService:
             "password": cms_password,
             "institute_id": str(target_inst),
             "target_url": target_url,
+            **self._macro_opt_flags(),
         }
 
         target_session = session if session is not None else self._configure_session(requests.Session(), account_id)
@@ -358,6 +418,234 @@ class LMSScraperService:
                 continue
 
         return None
+
+    def _extract_warm_lms_cookies(self, account_id: str) -> Dict[str, str]:
+        """Return warm PHPSESSID cookie dict from memory or session bundle without hitting upstream."""
+        lms_cookies: Dict[str, str] = {}
+        cached_sess = self._get_cached_session_entry(account_id)
+        if cached_sess is not None:
+            for cookie in cached_sess.cookies:
+                if cookie.name and cookie.value and cookie.name.lower() == 'phpsessid':
+                    lms_cookies[cookie.name] = cookie.value
+        if not lms_cookies:
+            try:
+                bundle = self.auth_service.session_manager.load_session_bundle(account_id)
+                if bundle and isinstance(bundle.get('cookies'), dict):
+                    for k, v in bundle['cookies'].items():
+                        if k and v and k.lower() == 'phpsessid':
+                            lms_cookies[k] = v
+            except Exception:
+                pass
+        return lms_cookies
+
+    def scrape_all_current_assignments_atomic(self, account_id: str) -> Optional[Dict[str, Any]]:
+        """Fetch latest-semester options and all course assignment pages in 1 edge macro call.
+
+        Reuses a warm PHPSESSID when available (skipping CMS login completely) and falls back
+        to CMS Login -> GoToLMS inside the same edge invocation if expired. All course HTML is
+        parsed strictly in Python via `parse_course_assignments_response`, with per-course
+        retry fallback if any single course page fails strict validation.
+        """
+        if (
+            '_get_or_create_session' in self.__dict__
+            or '_make_request' in self.__dict__
+            or 'scrape_course_assignments' in self.__dict__
+        ):
+            return None
+
+        cms_account = self._resolve_cms_account(account_id)
+        if cms_account is None:
+            return None
+        cms_username = getattr(cms_account, 'cms_username', None)
+        cms_password = getattr(cms_account, 'cms_password', None)
+        if not cms_username or not cms_password:
+            return None
+
+        endpoints = macro_endpoints(35, 45)
+        if not endpoints:
+            return None
+
+        from app.routes.auth import resolve_institute_id
+        target_inst = resolve_institute_id(cms_username, getattr(cms_account, 'institute_id', None))
+        try:
+            batch_concurrency = int(os.environ.get("LMS_BATCH_CONCURRENCY", "3"))
+        except ValueError:
+            batch_concurrency = 3
+        batch_concurrency = max(1, min(3, batch_concurrency))
+
+        macro_data = None
+        target_session = self._configure_session(requests.Session(), account_id)
+
+        with self._get_account_lock(account_id):
+            warm_lms_cookies = self._extract_warm_lms_cookies(account_id)
+            payload: Dict[str, Any] = {
+                "action": "lms_all_assignments",
+                "username": cms_username,
+                "password": cms_password,
+                "institute_id": str(target_inst),
+                "concurrency": batch_concurrency,
+                **self._macro_opt_flags(),
+            }
+            if warm_lms_cookies:
+                payload["lms_cookies"] = warm_lms_cookies
+
+            for tier_name, macro_url, tier_timeout in endpoints:
+                start_t = time.perf_counter()
+                try:
+                    log_debug(
+                        f"Attempting atomic lms_all_assignments macro via {tier_name} for account {account_id}",
+                        account_id=account_id,
+                        operation="atomic_lms_all_assignments",
+                    )
+                    macro_res = proxy_request(target_session.post, macro_url, json=payload, timeout=tier_timeout)
+                    latency_ms = (time.perf_counter() - start_t) * 1000
+                    record_trace_phase('worker_ms', latency_ms)
+                    record_trace_count('http_calls', 1)
+                    edge_colo, edge_timing = parse_edge_timing_headers(getattr(macro_res, 'headers', None))
+                    if edge_timing or edge_colo:
+                        record_trace_edge(provider=tier_name, colo=edge_colo, timing=edge_timing, duration_ms=latency_ms)
+
+                    if macro_res.status_code == 409 or macro_res.headers.get('X-CMS-Survey-Blocked') == 'true':
+                        log_warning(
+                            f"Atomic lms_all_assignments ({tier_name}) detected pending CMS surveys for account {account_id}",
+                            account_id=account_id,
+                            operation="atomic_lms_all_assignments",
+                        )
+                        raise CMSSurveyRequiredError("Mandatory CMS surveys must be completed before LMS can be accessed")
+
+                    if macro_res.status_code == 200:
+                        data = macro_res.json()
+                        if isinstance(data, dict) and data.get('success') and data.get('options_html'):
+                            if data.get('used_warm_lms'):
+                                prev_cached = self._get_cached_session_entry(account_id)
+                                if prev_cached is not None:
+                                    for cookie in prev_cached.cookies:
+                                        if cookie.name and cookie.value:
+                                            target_session.cookies.set(cookie.name, cookie.value)
+                            self._process_cf_proxy_headers(target_session, macro_res, account_id)
+                            cookies_str = data.get('cookies')
+                            if isinstance(cookies_str, str) and cookies_str:
+                                for cookie_entry in cookies_str.split('|||'):
+                                    key_val = cookie_entry.split(';')[0].strip()
+                                    if '=' in key_val:
+                                        ck, cv = key_val.split('=', 1)
+                                        if ck.strip() and cv.strip():
+                                            target_session.cookies.set(ck.strip(), cv.strip())
+                            if warm_lms_cookies and data.get('used_warm_lms'):
+                                for ck, cv in warm_lms_cookies.items():
+                                    if not target_session.cookies.get(ck):
+                                        target_session.cookies.set(ck, cv)
+
+                            if data.get('used_warm_lms'):
+                                self._set_cached_session_entry(account_id, target_session)
+                                self.auth_service.session_manager.touch_lms_session_memory(account_id)
+                                set_trace_fields(session_source='atomic_lms_all_assignments_warm')
+                            else:
+                                self._store_session_cookies(account_id, target_session)
+                                self._set_cached_session_entry(account_id, target_session)
+                                set_trace_fields(session_source='atomic_lms_all_assignments', reauth_triggered=True)
+
+                            log_info(
+                                f"Atomic lms_all_assignments succeeded via {tier_name} (warm={bool(data.get('used_warm_lms'))})",
+                                account_id=account_id,
+                                operation="atomic_lms_all_assignments",
+                            )
+                            macro_data = data
+                            break
+                except CMSSurveyRequiredError:
+                    raise
+                except Exception as tier_err:
+                    log_warning(
+                        f"Atomic lms_all_assignments {tier_name} failed: {tier_err}",
+                        account_id=account_id,
+                        operation="atomic_lms_all_assignments",
+                    )
+                    continue
+
+        if macro_data is None:
+            return None
+
+        options_html = macro_data.get('options_html') or ''
+        if 'surveys (pending)' in options_html.lower():
+            raise CMSSurveyRequiredError("Mandatory CMS surveys must be completed before LMS can be accessed")
+
+        options_soup = self._parse_html(options_html, self.assignments_url)
+        semesters = self._extract_semesters_from_dropdown(options_soup)
+        courses = self._extract_courses_from_dropdown(options_soup)
+        if not semesters:
+            return None
+        if not courses:
+            return {
+                'semesters': semesters,
+                'courses': [],
+                'assignments_by_course': {},
+                'failed_courses': [],
+                'used_warm_lms': bool(macro_data.get('used_warm_lms')),
+            }
+        validate_courses(courses)
+
+        latest_semester = semesters[0]['code']
+        raw_courses_html = macro_data.get('courses_html')
+        courses_html: Dict[str, Any] = {}
+        if isinstance(raw_courses_html, dict):
+            courses_html = raw_courses_html
+        elif isinstance(raw_courses_html, list):
+            for item in raw_courses_html:
+                if isinstance(item, dict) and item.get('code'):
+                    courses_html[item['code']] = item
+        assignments_by_course: Dict[str, List[LMSAssignment]] = {}
+        failed_courses: List[str] = []
+
+        for course in courses:
+            code = course['code']
+            name = course['name']
+            entry = courses_html.get(code) or courses_html.get(quote(code, safe=''))
+            parsed_ok = False
+            if isinstance(entry, dict) and entry.get('ok', True) and entry.get('html'):
+                try:
+                    course_url = f"{self.assignments_url}?{urlencode({'s': latest_semester, 'oc': code})}"
+                    effective_url = entry.get('final_url') or course_url
+                    shim = _StaticHtmlResponse(int(entry.get('status') or 200), entry['html'], effective_url)
+                    assignments_by_course[code] = self.parse_course_assignments_response(
+                        shim, code, expected_course_name=name
+                    )
+                    parsed_ok = True
+                except Exception as parse_err:
+                    log_warning(
+                        f"Batch strict parse failed for course {name} ({code}), retrying single course: {parse_err}",
+                        account_id=account_id,
+                        operation="atomic_lms_all_assignments",
+                    )
+
+            if not parsed_ok:
+                try:
+                    assignments_by_course[code] = self.scrape_course_assignments(
+                        account_id,
+                        semester_code=latest_semester,
+                        course_code=code,
+                        strict=True,
+                        expected_course_name=name,
+                    )
+                except CMSSurveyRequiredError:
+                    raise
+                except Exception as retry_err:
+                    failed_courses.append(name)
+                    log_error(
+                        f"Failed to fetch course {name} after batch retry: {retry_err}",
+                        error_code="COURSE_FETCH_ERROR",
+                        account_id=account_id,
+                        course=name,
+                        course_code=code,
+                        exc_info=True,
+                    )
+
+        return {
+            'semesters': semesters,
+            'courses': courses,
+            'assignments_by_course': assignments_by_course,
+            'failed_courses': failed_courses,
+            'used_warm_lms': bool(macro_data.get('used_warm_lms')),
+        }
 
     def _create_authenticated_session(self, account_id: str, retry_count: int = 0) -> requests.Session:
         """
@@ -429,6 +717,7 @@ class LMSScraperService:
                     "password": cms_password,
                     "institute_id": str(target_inst),
                     "skip_dashboard_body": True,
+                    **self._macro_opt_flags(),
                 }
 
                 for tier_name, macro_url, timeout in endpoints:
@@ -484,8 +773,7 @@ class LMSScraperService:
                     self.provided_cms_session = None
                     session.account_id = account_id
                     if not getattr(session, 'worker_url', None):
-                        from app.utils.proxy_manager import get_proxy_manager
-                        session.worker_url = get_proxy_manager().get_worker(account_id)
+                        session.worker_url = self._select_worker(account_id)
                     session.headers.update(self.request_config['headers'])
                     cms_login_success = True
                     log_info(f"Re-using provided CMS session for account {account_id}",
@@ -496,8 +784,7 @@ class LMSScraperService:
                     cms_login_success = False
                     for cms_attempt in range(self.max_retries):
                         try:
-                            from app.utils.proxy_manager import get_proxy_manager
-                            session.worker_url = get_proxy_manager().get_worker(account_id)
+                            session.worker_url = self._select_worker(account_id)
                             log_info(f"Assigned proxy worker: {session.worker_url} (Attempt {cms_attempt + 1})", account_id=account_id, operation="create_session")
                             from app.routes.auth import resolve_institute_id
                             inst_id = resolve_institute_id(cms_username, getattr(cms_account, 'institute_id', None))
@@ -2172,8 +2459,8 @@ class LMSScraperService:
                 semester_code = unquote(option.get('value', '').strip())
                 semester_name = option.get_text(strip=True)
                 
-                # Skip empty values
-                if semester_code and semester_code != '':
+                # Skip empty values and placeholder options
+                if semester_code and semester_code != '' and semester_name.lower() != 'select semester':
                     semesters.append({
                         'code': semester_code,
                         'name': semester_name

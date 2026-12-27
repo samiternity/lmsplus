@@ -6,6 +6,7 @@ from flask_login import login_required, current_user
 from app.utils.enhanced_scraper import scraper_manager
 from app.utils.data_manager import data_manager
 from app.utils.session_auth import is_account_authenticated
+from app.utils.lms_logger import scraper_trace
 from datetime import datetime, timedelta
 import json
 import os
@@ -108,8 +109,11 @@ def community_service():
         
         # If no cached data, try to scrape fresh data
         if not community_data:
-            scraper = scraper_manager.get_scraper(active_account)
-            community_data = scraper.scrape_community_service(active_account.cms_username)
+            from app.services.lms_scraper_service import LMSScraperService
+            with LMSScraperService._get_account_lock(account_id):
+                with scraper_trace('community_service_load', account_id=account_id, route='/community-service'):
+                    scraper = scraper_manager.get_scraper(active_account)
+                    community_data = scraper.scrape_community_service(active_account.cms_username)
             
             if community_data and (community_data.get('activities') or community_data.get('opportunities')):
                 # Check for real data in opportunities or activities
@@ -178,8 +182,11 @@ def refresh_community_service():
             flash('Community service is not applicable for IPP campus.', 'info')
             return redirect(url_for('community.community_service'))
         
-        scraper = scraper_manager.get_scraper(active_account)
-        community_data = scraper.scrape_community_service(active_account.cms_username)
+        from app.services.lms_scraper_service import LMSScraperService
+        with LMSScraperService._get_account_lock(account_id):
+            with scraper_trace('community_service_refresh', account_id=account_id, route='/community-service/refresh'):
+                scraper = scraper_manager.get_scraper(active_account)
+                community_data = scraper.scrape_community_service(active_account.cms_username)
         if community_data and not community_data.get('error'):
             if community_data.get('activities') or community_data.get('opportunities'):
                 flash('Community service data refreshed successfully!', 'success')

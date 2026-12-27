@@ -301,7 +301,7 @@ class TestEnhancedScraperInstituteResolution:
             assert res.status_code == 401
             mock_cred.assert_called_once_with('01-131232-001', 'secret', '9')
             mock_scraper.scrape_full_sync_atomic.assert_called_once_with(
-                '01-131232-001', 'secret', institute_id='9'
+                '01-131232-001', 'secret', institute_id='9', include_lms_gateway=True
             )
 
 

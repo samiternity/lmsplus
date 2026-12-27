@@ -116,7 +116,7 @@ test('throttled file retries once; HTML login fails without ZIP completion', asy
 test('concurrency benchmark uses bounded parallelism with identical output', async () => {
   const files = Array.from({length:6}, (_, i) => ({url:url+i, name:`${i}.pdf`}));
   const runs = [];
-  for (const concurrency of [1, 3]) {
+  for (const concurrency of [1, 2, 3]) {
     let active = 0, peak = 0;
     const context = runtime(async (_, options) => {
       if (options.method === 'HEAD') return new Response(null, {headers:{'Content-Length':'3'}});
@@ -131,8 +131,10 @@ test('concurrency benchmark uses bounded parallelism with identical output', asy
     assert(peak <= concurrency);
   }
   assert.deepEqual(runs[0].bytes, runs[1].bytes);
-  assert.equal(runs[1].peak, 3);
-  console.log(`Simulated latency benchmark: serial ${runs[0].ms} ms; parallel ${runs[1].ms} ms. Live LMS validation still required.`);
+  assert.deepEqual(runs[0].bytes, runs[2].bytes);
+  assert.equal(runs[1].peak, 2);
+  assert.equal(runs[2].peak, 3);
+  console.log(`Simulated latency benchmark: serial ${runs[0].ms} ms; parallel(2) ${runs[1].ms} ms; parallel(3) ${runs[2].ms} ms. Live LMS validation still required.`);
 });
 test('unknown oversized files abort and excessive file counts never fetch', async () => {
   let reads = 0;

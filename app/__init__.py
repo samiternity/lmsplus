@@ -166,8 +166,10 @@ def create_app():
     app.register_blueprint(discord_oauth_bp, url_prefix='/discord')
     app.register_blueprint(errors_bp)
 
-    from lms_mcp.core import ConnectorSettings
-    connector_settings = None if config.is_local else ConnectorSettings.from_environment()
+    connector_settings = None
+    if not config.is_local and os.environ.get('LMS_MCP_ENABLED', 'false').lower() == 'true':
+        from lms_mcp.core import ConnectorSettings
+        connector_settings = ConnectorSettings.from_environment()
     if connector_settings:
         from lms_mcp.runtime import build_runtime
         from app.routes.assignment_connector import connector_bp
@@ -231,48 +233,46 @@ def create_app():
                 
         return dict(now=datetime.now, is_syncing=is_syncing, is_production=is_production)
     
-    # Initialize LMS service and migrate existing accounts
+    # Initialize LMS service and (local-disk mode only) migrate legacy local accounts
     with app.app_context():
-        from app.services.lms_service import LMSService
-        from app.models.account import account_manager
-        
-        app.logger.info("[STARTUP] Checking for LMS data migration...")
-        migration_success = account_manager.migrate_existing_accounts_for_lms()
-        if migration_success:
-            app.logger.info("[STARTUP] LMS data migration completed successfully")
-        else:
-            app.logger.warning("[STARTUP] LMS data migration encountered issues")
-        
-        # Verify backward compatibility
-        app.logger.info("[STARTUP] Verifying LMS backward compatibility...")
-        is_compatible, compatibility_report = account_manager.verify_lms_compatibility()
-        if is_compatible:
-            app.logger.info("[STARTUP] LMS backward compatibility verified")
-        else:
-            app.logger.warning("[STARTUP] LMS compatibility issues detected:")
-            app.logger.info(compatibility_report)
-        
+        if not config.use_firestore:
+            from app.models.account import account_manager
+
+            app.logger.info("[STARTUP] Checking for LMS data migration...")
+            migration_success = account_manager.migrate_existing_accounts_for_lms()
+            if migration_success:
+                app.logger.info("[STARTUP] LMS data migration completed successfully")
+            else:
+                app.logger.warning("[STARTUP] LMS data migration encountered issues")
+
+            # Verify backward compatibility
+            app.logger.info("[STARTUP] Verifying LMS backward compatibility...")
+            is_compatible, compatibility_report = account_manager.verify_lms_compatibility()
+            if is_compatible:
+                app.logger.info("[STARTUP] LMS backward compatibility verified")
+            else:
+                app.logger.warning("[STARTUP] LMS compatibility issues detected:")
+                app.logger.info(compatibility_report)
+
         # Initialize LMS service (reuse shared route singleton so memory caches stay unified)
         app.logger.info("[STARTUP] Initializing LMS service...")
         from app.routes.lms import lms_service as shared_lms_service
         app.lms_service = shared_lms_service
         app.logger.info("[STARTUP] LMS service initialized successfully")
-        
-        # Initialize LMS Cache Service
+
+        # Initialize shared LMS Cache Service singleton (avoids duplicate cleanup threads)
         app.logger.info("[STARTUP] Initializing LMS Cache Service...")
         try:
-            from app.services.lms_cache_service import LMSCacheService, get_cache_service
-            
-            # Create cache directory if it doesn't exist
+            from app.services.lms_cache_service import init_cache_service
+
             cache_dir = app.config['LMS_CACHE_DIR']
             os.makedirs(cache_dir, exist_ok=True)
-            
-            # Initialize cache service with configuration
-            cache_service = LMSCacheService(cache_dir=cache_dir)
-            cache_service.max_memory_entries = app.config['LMS_CACHE_MAX_ENTRIES']
-            cache_service.enable_disk_cache = app.config['LMS_ENABLE_DISK_CACHE']
-            cache_service.enable_stale_while_revalidate = app.config['LMS_ENABLE_STALE_WHILE_REVALIDATE']
-            
+            cache_service = init_cache_service(
+                cache_dir=cache_dir,
+                max_memory_entries=app.config['LMS_CACHE_MAX_ENTRIES'],
+                enable_disk_cache=app.config['LMS_ENABLE_DISK_CACHE'],
+                enable_stale_while_revalidate=app.config['LMS_ENABLE_STALE_WHILE_REVALIDATE'],
+            )
             app.cache_service = cache_service
             app.logger.info(f"[STARTUP] LMS Cache Service initialized (dir: {cache_dir}, max_entries: {app.config['LMS_CACHE_MAX_ENTRIES']})")
         except Exception as e:

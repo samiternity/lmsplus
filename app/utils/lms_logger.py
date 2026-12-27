@@ -506,7 +506,13 @@ class ScraperTrace:
             slow_ms = 2000.0
 
         is_reauth = (
-            self.session_source in ('atomic_reauth', 'atomic_lms_fetch', 'atomic_lms_gateway', 'legacy_fallback')
+            self.session_source in (
+                'atomic_reauth',
+                'atomic_lms_fetch',
+                'atomic_lms_gateway',
+                'atomic_lms_all_assignments',
+                'legacy_fallback',
+            )
             or bool(self.extra.get('reauth_triggered'))
         )
 
@@ -625,7 +631,11 @@ def parse_edge_timing_headers(headers) -> tuple[Optional[str], Optional[Dict[str
     """Extract edge colo and timing JSON dict from Cloudflare/Supabase proxy response headers."""
     if not headers:
         return None, None
-    colo = headers.get('X-Edge-Colo')
+    colo = (
+        headers.get('X-Edge-Colo')
+        or headers.get('x-sb-edge-region')
+        or headers.get('X-Sb-Edge-Region')
+    )
     if not colo:
         cf_ray = headers.get('CF-Ray') or headers.get('cf-ray') or ''
         if '-' in cf_ray:

@@ -81,7 +81,7 @@ jobs:
         with:
           project_id: unitrack-61e76
           service: university-portal
-          region: us-central1
+          region: asia-south1
           source: .
           flags: >-
             --allow-unauthenticated
@@ -133,11 +133,17 @@ jobs:
             TURNSTILE_SECRET_KEY=${{ secrets.TURNSTILE_SECRET_KEY }}
 
       - name: Route traffic to the deployed revision
-        run: gcloud run services update-traffic university-portal --project unitrack-61e76 --region us-central1 --to-latest
+        run: gcloud run services update-traffic university-portal --project unitrack-61e76 --region asia-south1 --to-latest
 
       - name: Prune superseded Artifact Registry images
         continue-on-error: true
         run: python3 scripts/prune_deployment_images.py production
+
+      - name: Prepare static assets for Firebase Hosting CDN
+        run: |
+          rm -rf public/static public/favicon.ico
+          cp -R app/static public/static
+          cp app/static/logo-transparent.png public/favicon.ico
 
       - name: Deploy Firebase Hosting
         uses: FirebaseExtended/action-hosting-deploy@v0

@@ -3,8 +3,7 @@ FROM python:3.11-slim
 # Only non-secret, non-environment-specific defaults here.
 # All Firebase config and secrets are injected at deploy time
 # via Cloud Run environment variables (--set-env-vars or Secret Manager).
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
+ENV PYTHONUNBUFFERED=1 \
     PORT=8080
 
 WORKDIR /app
@@ -19,8 +18,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy project files
+# Copy project files and pre-compile Python bytecode so Cloud Run cold starts
+# do not re-compile all modules on every boot.
 COPY . .
+RUN python -m compileall -q /app
+
+ENV PYTHONDONTWRITEBYTECODE=1
 
 # Expose port
 EXPOSE 8080

@@ -14,9 +14,46 @@ from app.utils.lms_logger import (
 )
 from app.models.account import CMSAccount
 import threading
+from typing import Dict, Optional
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from bs4 import BeautifulSoup
+
+# Process-local timestamp of the most recent verified CMS attendance scrape per account.
+# Prevents repeated background CMS refreshes when attendance data is unchanged and Firestore
+# dirty-checking intentionally skips updating `last_updated`.
+_attendance_verified_at: dict[str, float] = {}
+_attendance_verified_lock = threading.Lock()
+
+
+def mark_attendance_verified(account_id: str) -> None:
+    if not account_id:
+        return
+    with _attendance_verified_lock:
+        _attendance_verified_at[str(account_id)] = time.monotonic()
+
+
+def attendance_verified_age_seconds(account_id: str) -> float:
+    if not account_id:
+        return float('inf')
+    with _attendance_verified_lock:
+        ts = _attendance_verified_at.get(str(account_id))
+    if ts is None:
+        return float('inf')
+    return max(0.0, time.monotonic() - ts)
+
+
+def _cms_macro_opt_flags() -> dict:
+    flags = {}
+    if os.environ.get("SKIP_CMS_DASHBOARD", "true").lower() != "false":
+        flags["skip_cms_dashboard"] = True
+    try:
+        from app.config import get_config
+        if get_config().is_testing:
+            flags["debug_hops"] = True
+    except Exception:
+        pass
+    return flags
 
 
 class EnhancedCMSScraper(BahriaCMSScraper):
@@ -49,24 +86,41 @@ class EnhancedCMSScraper(BahriaCMSScraper):
             self._session_loaded = True
             self.load_session(self.account.cms_username)
     
-    def save_session(self, username=None):
-        """Save session cookies for the account"""
-        if not self.persist_session:
+    def save_session(self, username=None, *, persist_firestore: bool = True, fresh_lms_cookies: Optional[Dict[str, str]] = None):
+        """Save session cookies for the account.
+
+        Only promotes cookies to ``session_type='combined'`` (with a fresh 25-min LMS TTL)
+        when ``fresh_lms_cookies`` explicitly carries a newly established ``PHPSESSID``.
+        CMS-only saves never resurrect a stale ``PHPSESSID`` that may linger in memory.
+        """
+        if not self.persist_session or not persist_firestore:
             return False
         try:
+            cms_cookie_dict = {
+                k: v for k, v in requests.utils.dict_from_cookiejar(self.session.cookies).items()
+                if k.lower() != 'phpsessid' and v
+            }
+            has_fresh_lms = isinstance(fresh_lms_cookies, dict) and any(
+                k.lower() == 'phpsessid' and v for k, v in fresh_lms_cookies.items()
+            )
+
             # Save to standard CMS data manager
             result = data_manager.save_session_data(self.account_id, self.session.cookies)
             
-            # Also sync these CMS cookies into the LMS session manager
-            # This ensures if LMS needs to authenticate, it can try to use this fresh CMS session
+            # Also sync cookies into the LMS session manager.
             try:
                 from app.services.lms_session_manager import LMSSessionManager
-                import requests
-                
                 lms_mgr = LMSSessionManager()
-                cookie_dict = requests.utils.dict_from_cookiejar(self.session.cookies)
-                # Store as CMS cookies in the unified session
-                lms_mgr.store_session_cookies(self.account_id, cookie_dict, session_type='cms')
+                if has_fresh_lms:
+                    combined_dict = {**cms_cookie_dict, **{k: v for k, v in fresh_lms_cookies.items() if k and v}}
+                    lms_mgr.store_session_cookies(
+                        self.account_id,
+                        combined_dict,
+                        expires_at=datetime.now() + timedelta(minutes=25),
+                        session_type='combined',
+                    )
+                else:
+                    lms_mgr.store_session_cookies(self.account_id, cms_cookie_dict, session_type='cms')
             except Exception as e:
                 print(f"Warning: Failed to sync CMS session to LMS manager: {e}")
                 
@@ -158,7 +212,8 @@ class EnhancedCMSScraper(BahriaCMSScraper):
             "action": action,
             "username": username,
             "password": password,
-            "institute_id": str(target_inst)
+            "institute_id": str(target_inst),
+            **_cms_macro_opt_flags(),
         }
         
         # Tier 1 (Cloudflare: 100k/day free) -> Tier 2 (Supabase: 500k/mo fallback)
@@ -196,7 +251,7 @@ class EnhancedCMSScraper(BahriaCMSScraper):
                                 k, v = key_val.split('=', 1)
                                 self.session.cookies.set(k, v)
                     
-                    self.save_session(username)
+                    self.save_session(username, persist_firestore=False)
                     logger.info(f"[{self.account_id}] Atomic {action} scrape successful via {tier_name}")
                     return _make_soup(resp.text)
                 else:
@@ -233,7 +288,7 @@ class EnhancedCMSScraper(BahriaCMSScraper):
         """Scrape profile in a single atomic edge execution (Login + Fetch)."""
         return self.scrape_page_atomic("profile", username, password, institute_id)
 
-    def scrape_full_sync_atomic(self, username: str, password: str, institute_id: str = None):
+    def scrape_full_sync_atomic(self, username: str, password: str, institute_id: str = None, *, include_lms_gateway: bool = False):
         """
         Scrape entire first-run dataset in a single atomic edge macro execution.
         Tier 1: Cloudflare Worker Macro (https://proxy.example.invalid/?macro=true)
@@ -255,8 +310,11 @@ class EnhancedCMSScraper(BahriaCMSScraper):
             "action": "full_sync",
             "username": username,
             "password": password,
-            "institute_id": str(target_inst)
+            "institute_id": str(target_inst),
+            **_cms_macro_opt_flags(),
         }
+        if include_lms_gateway:
+            payload["include_lms_gateway"] = True
 
         # Tier 1 (Cloudflare: 100k/day) -> Tier 2 (Supabase: 500k/month fallback)
         endpoints = macro_endpoints(20, 30)
@@ -382,6 +440,7 @@ class EnhancedCMSScraper(BahriaCMSScraper):
                     if attendance_data and 'courses' in attendance_data and not attendance_data.get('error'):
                         attendance_data['last_updated'] = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
                         self.save_data(target_username, 'attendance', attendance_data)
+                        mark_attendance_verified(self.account_id)
                         return attendance_data
         except Exception as e:
             logger.warning(f"[{self.account_id}] Atomic attendance scrape failed: {e}")
@@ -395,7 +454,10 @@ class EnhancedCMSScraper(BahriaCMSScraper):
                         return None
                 else:
                     return None
-            return super().scrape_attendance(target_username)
+            fallback_data = super().scrape_attendance(target_username)
+            if fallback_data and 'courses' in fallback_data and not fallback_data.get('error'):
+                mark_attendance_verified(self.account_id)
+            return fallback_data
         except Exception as e:
             logger.warning(f"[{self.account_id}] Standard attendance scrape failed: {e}")
             return None
@@ -557,7 +619,8 @@ class EnhancedCMSScraper(BahriaCMSScraper):
             "password": password,
             "course_code": course_code or "",
             "detail_url": detail_url or "",
-            "institute_id": str(target_inst)
+            "institute_id": str(target_inst),
+            **_cms_macro_opt_flags(),
         }
 
         endpoints = macro_endpoints(25, 30)
@@ -603,7 +666,7 @@ class EnhancedCMSScraper(BahriaCMSScraper):
                                     k, v = key_val.split('=', 1)
                                     self.session.cookies.set(k, v)
 
-                        self.save_session(username)
+                        self.save_session(username, persist_firestore=False)
                         logger.info(f"[{self.account_id}] Atomic attendance_summary successful via {tier_name}")
                         soup = _make_soup(resp.text)
                         parsed = self.parse_attendance_summary(soup)
@@ -926,7 +989,14 @@ class MultiAccountScraperManager:
         
         return self.active_scrapers[account.account_id]
 
-    def _launch_concurrent_lms_assignments(self, account: CMSAccount, scraper: EnhancedCMSScraper, app_obj=None):
+    def _launch_concurrent_lms_assignments(
+        self,
+        account: CMSAccount,
+        scraper: EnhancedCMSScraper,
+        app_obj=None,
+        *,
+        initial_survey_blocked: bool = False,
+    ):
         """Spawn concurrent daemon thread to fetch LMS assignments snapshot while CMS pages are ingested."""
         account_id = account.account_id
         
@@ -966,8 +1036,15 @@ class MultiAccountScraperManager:
                     from app.services.lms_dashboard_service import LMSDashboardService
                     from app.services.lms_scraper_service import CMSSurveyRequiredError
 
+                    pending_initial_survey = bool(initial_survey_blocked)
                     while True:
                         try:
+                            if pending_initial_survey:
+                                pending_initial_survey = False
+                                raise CMSSurveyRequiredError(
+                                    "Mandatory CMS surveys detected during full_sync before LMS access"
+                                )
+
                             dashboard_svc = LMSDashboardService(LMSService(provided_cms_session=scraper.session))
                             cache_key = f"pending_assignments:{account_id}"
                             result = dashboard_svc._fetch_and_cache_assignments(account_id, cache_key)
@@ -1012,14 +1089,18 @@ class MultiAccountScraperManager:
                             elif action == 'resume':
                                 print(f"[{account_id}] Resuming LMS assignment fetch after survey autofill...")
                                 worker_info['survey_blocked'] = False
-                                # Synchronize fresh combined cookies
+                                # Synchronize fresh combined cookies (keep PHPSESSID out of CMS jar)
                                 try:
                                     from app.services.lms_session_manager import LMSSessionManager
+                                    from app.services.lms_scraper_service import LMSScraperService
                                     lms_mgr = LMSSessionManager()
                                     fresh_cookies = lms_mgr.get_session_cookies(account_id, session_type="combined")
                                     if fresh_cookies and isinstance(fresh_cookies, dict):
                                         for k, v in fresh_cookies.items():
-                                            scraper.session.cookies.set(k, v)
+                                            if k.lower() != 'phpsessid' and v:
+                                                scraper.session.cookies.set(k, v)
+                                        if any(k.lower() == 'phpsessid' and v for k, v in fresh_cookies.items()):
+                                            LMSScraperService.prime_cached_session(account_id, fresh_cookies)
                                 except Exception as ce:
                                     print(f"[{account_id}] Cookie refresh warning after survey: {ce}")
                                 continue
@@ -1195,23 +1276,64 @@ class MultiAccountScraperManager:
         scraper = self.get_scraper(account)
         html_map = atomic_bundle.get('html', {})
 
-        # Ingest cookies into account scraper session & LMS session manager
+        # Ingest cookies strictly from the current atomic_bundle so stale PHPSESSID
+        # cookies from prior logins on a cached EnhancedCMSScraper are never resurrected.
+        bundle_cookies: Dict[str, str] = {}
         cookies_val = atomic_bundle.get('cookies')
         if isinstance(cookies_val, str):
             for cookie_entry in cookies_val.split('|||'):
                 key_val = cookie_entry.split(';')[0].strip()
                 if '=' in key_val:
                     k, v = key_val.split('=', 1)
-                    scraper.session.cookies.set(k, v)
-            scraper.save_session(account.cms_username)
+                    k = k.strip()
+                    v = v.strip()
+                    if k and v:
+                        bundle_cookies[k] = v
         elif isinstance(cookies_val, dict):
             for k, v in cookies_val.items():
-                scraper.session.cookies.set(k, v)
-            scraper.save_session(account.cms_username)
+                if k and v:
+                    bundle_cookies[str(k).strip()] = str(v).strip()
+
+        # Keep PHPSESSID out of the long-lived CMS scraper cookie jar; only promote
+        # to combined LMS session when the current bundle freshly established LMS.
+        for existing_name in list(scraper.session.cookies.keys()):
+            if existing_name.lower() == 'phpsessid':
+                try:
+                    del scraper.session.cookies[existing_name]
+                except Exception:
+                    pass
+
+        lms_flag = atomic_bundle.get('lms_session_established')
+        has_fresh_lms_cookie = (
+            lms_flag is not False
+            and any(k.lower() == 'phpsessid' and v for k, v in bundle_cookies.items())
+        )
+        if bundle_cookies:
+            for k, v in bundle_cookies.items():
+                if k.lower() != 'phpsessid':
+                    scraper.session.cookies.set(k, v)
+            scraper.save_session(
+                account.cms_username,
+                fresh_lms_cookies=(bundle_cookies if has_fresh_lms_cookie else None),
+            )
+
+        # If full_sync freshly established an LMS PHPSESSID via include_lms_gateway=True,
+        # pre-warm LMSScraperService's in-memory session cache before spawning LMS assignments.
+        if has_fresh_lms_cookie:
+            try:
+                from app.services.lms_scraper_service import LMSScraperService
+                LMSScraperService.prime_cached_session(account_id, bundle_cookies)
+            except Exception:
+                pass
 
         # Spawn concurrent LMS assignment fetching immediately in background thread
         if 'assignments' in data_types:
-            self._launch_concurrent_lms_assignments(account, scraper, app_obj=app_obj)
+            self._launch_concurrent_lms_assignments(
+                account,
+                scraper,
+                app_obj=app_obj,
+                initial_survey_blocked=bool(atomic_bundle.get('survey_blocked')),
+            )
 
         completed_steps = ['auth']
         failed_steps = []
@@ -1329,6 +1451,7 @@ class MultiAccountScraperManager:
                     att_data = scraper.parse_attendance(soup)
                     if att_data:
                         scraper.save_data(account.cms_username, 'attendance', att_data)
+                        mark_attendance_verified(account_id)
                         completed_steps.append('attendance')
                     else:
                         failed_steps.append('attendance')
@@ -1571,7 +1694,8 @@ class MultiAccountScraperManager:
                     atomic_bundle = scraper.scrape_full_sync_atomic(
                         account.cms_username,
                         account.cms_password,
-                        inst_id
+                        inst_id,
+                        include_lms_gateway=('assignments' in data_types),
                     )
 
                     if atomic_bundle and atomic_bundle.get('cms_down'):

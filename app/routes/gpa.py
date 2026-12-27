@@ -6,6 +6,7 @@ from flask_login import login_required, current_user
 from app.utils.enhanced_scraper import scraper_manager
 from app.utils.data_manager import data_manager
 from app.utils.session_auth import is_account_authenticated
+from app.utils.lms_logger import scraper_trace
 
 gpa_bp = Blueprint('gpa', __name__)
 
@@ -110,8 +111,11 @@ def provisional_results():
         
         # If no cached data, try to scrape fresh data
         if not gpa_data:
-            scraper = scraper_manager.get_scraper(active_account)
-            gpa_data = scraper.scrape_gpa_data(active_account.cms_username)
+            from app.services.lms_scraper_service import LMSScraperService
+            with LMSScraperService._get_account_lock(account_id):
+                with scraper_trace('gpa_load', account_id=account_id, route='/provisional-results'):
+                    scraper = scraper_manager.get_scraper(active_account)
+                    gpa_data = scraper.scrape_gpa_data(active_account.cms_username)
             
             if gpa_data and gpa_data.get('semesters'):
                 has_real_data = any(
@@ -163,9 +167,12 @@ def refresh_provisional_results():
                 'account_id': account_id
             }), 403
         
-        # Get scraper for this account
-        scraper = scraper_manager.get_scraper(active_account)
-        gpa_data = scraper.scrape_gpa_data(active_account.cms_username)
+        # Get scraper for this account under per-account single-flight lock
+        from app.services.lms_scraper_service import LMSScraperService
+        with LMSScraperService._get_account_lock(account_id):
+            with scraper_trace('gpa_refresh', account_id=account_id, route='/provisional-results/refresh'):
+                scraper = scraper_manager.get_scraper(active_account)
+                gpa_data = scraper.scrape_gpa_data(active_account.cms_username)
         if gpa_data and not gpa_data.get('error'):
             if gpa_data.get('semesters'):
                 flash('Provisional results refreshed successfully!', 'success')

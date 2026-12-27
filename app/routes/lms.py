@@ -647,10 +647,17 @@ def lecture_notes():
 @login_required
 @require_lms_authentication
 def quizzes():
-    if not get_active_account_id():
+    account_id = get_active_account_id()
+    if not account_id:
         flash('No active account found.', 'error')
         return redirect(url_for('main.dashboard'))
-    return render_template('lms_quizzes.html', load_via_ajax=True)
+    initial_options = lms_service.get_cached_options(account_id, 'quizzes')
+    return render_template(
+        'lms_quizzes.html',
+        load_via_ajax=True,
+        active_account_id=account_id,
+        initial_options=initial_options,
+    )
 
 
 def _quiz_error_response(error):

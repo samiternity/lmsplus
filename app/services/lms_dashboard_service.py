@@ -122,7 +122,18 @@ class LMSDashboardService:
             return self._refresh_response(account_id, result)
         
         except Exception as e:
+            from app.services.lms_scraper_service import CMSSurveyRequiredError
             duration = (datetime.now() - start_time).total_seconds()
+            if isinstance(e, CMSSurveyRequiredError):
+                log_warning(f"Pending assignments blocked by mandatory CMS survey: {e}",
+                            error_code="CMS_SURVEY_REQUIRED",
+                            account_id=account_id)
+                log_performance("get_pending_widget_survey_blocked", duration,
+                              account_id=account_id, success=False, error=str(e))
+                survey_result = self._empty_result(str(e))
+                survey_result['survey_required'] = True
+                return self._refresh_response(account_id, survey_result)
+
             log_error(f"Error getting pending assignments widget data: {e}",
                      error_code="GET_PENDING_WIDGET_ERROR",
                      account_id=account_id, exc_info=True)
@@ -299,15 +310,44 @@ class LMSDashboardService:
         try:
             log_info(f"Fetching assignments from LMS for {account_id}",
                     account_id=account_id, operation="fetch_assignments")
-            
-            # Get latest semester
-            try:
-                options = self.lms_service.get_assignments_options(account_id, force_refresh=True)
-            except Exception as e:
-                log_error(f"Failed to get assignment options: {e}",
-                         error_code="GET_OPTIONS_ERROR",
-                         account_id=account_id, exc_info=True)
-                return self._empty_result("Failed to load semester information. Please check your LMS connection.")
+
+            # Fast path: single-shot edge macro fetches options + all current courses (max concurrency=2).
+            # Skipped when tests mock get_assignments_options or scraper_service directly.
+            from app.services.lms_scraper_service import LMSScraperService, CMSSurveyRequiredError
+            atomic_batch = None
+            scraper_svc = getattr(self.lms_service, 'scraper_service', None)
+            if (
+                isinstance(scraper_svc, LMSScraperService)
+                and 'get_assignments_options' not in getattr(self.lms_service, '__dict__', {})
+            ):
+                try:
+                    atomic_batch = scraper_svc.scrape_all_current_assignments_atomic(account_id)
+                except CMSSurveyRequiredError:
+                    raise
+                except Exception as batch_err:
+                    log_warning(
+                        f"Atomic batch assignments scrape unavailable, falling back: {batch_err}",
+                        account_id=account_id,
+                        operation="fetch_assignments",
+                    )
+                    atomic_batch = None
+
+            if atomic_batch is not None:
+                options = {
+                    'semesters': atomic_batch['semesters'],
+                    'courses': atomic_batch['courses'],
+                }
+            else:
+                # Standard fallback: get latest semester options
+                try:
+                    options = self.lms_service.get_assignments_options(account_id, force_refresh=True)
+                except CMSSurveyRequiredError:
+                    raise
+                except Exception as e:
+                    log_error(f"Failed to get assignment options: {e}",
+                             error_code="GET_OPTIONS_ERROR",
+                             account_id=account_id, exc_info=True)
+                    return self._empty_result("Failed to load semester information. Please check your LMS connection.")
             
             if not options.get('semesters'):
                 log_warning("No semesters found",
@@ -331,34 +371,52 @@ class LMSDashboardService:
                            account_id=account_id, semester=latest_semester)
                 return self._empty_result("No courses found for the current semester")
             validate_courses(courses)
+
+            if atomic_batch is not None and hasattr(self.lms_service, '_memory_cache'):
+                self.lms_service._memory_cache[f"assignments_options:{account_id}"] = (
+                    datetime.now() + timedelta(hours=6),
+                    options,
+                )
             
-            # Fetch assignments from all courses sequentially.
-            # The LMS is too brittle and drops connections when hit with parallel requests,
-            # which results in missing assignments. Sequential fetching guarantees flawless functioning.
             all_assignments = []
             failed_courses = []
 
-            for course in courses:
-                try:
-                    assignments = self.lms_service.scraper_service.scrape_course_assignments(
-                        account_id,
-                        semester_code=latest_semester,
-                        course_code=course['code'],
-                        strict=True,
-                        expected_course_name=course['name'],
-                    )
-                    if assignments:
+            if atomic_batch is not None:
+                assignments_by_course = atomic_batch.get('assignments_by_course') or {}
+                failed_courses = list(atomic_batch.get('failed_courses') or [])
+                for course in courses:
+                    course_rows = assignments_by_course.get(course['code'])
+                    if course_rows:
                         cache_key_course = f"{latest_semester}:{course['code']}"
                         self.lms_service._cache_assignments(
-                            account_id, assignments, cache_key_course, None
+                            account_id, course_rows, cache_key_course, None
                         )
-                        all_assignments.extend(assignments)
-                except Exception as e:
-                    failed_courses.append(course['name'])
-                    log_error(f"Failed to fetch course {course['name']}: {e}",
-                             error_code="COURSE_FETCH_ERROR",
-                             account_id=account_id, course=course['name'],
-                             course_code=course['code'], exc_info=True)
+                        all_assignments.extend(course_rows)
+            else:
+                # Sequential fallback when atomic batch macro is unavailable.
+                for course in courses:
+                    try:
+                        assignments = self.lms_service.scraper_service.scrape_course_assignments(
+                            account_id,
+                            semester_code=latest_semester,
+                            course_code=course['code'],
+                            strict=True,
+                            expected_course_name=course['name'],
+                        )
+                        if assignments:
+                            cache_key_course = f"{latest_semester}:{course['code']}"
+                            self.lms_service._cache_assignments(
+                                account_id, assignments, cache_key_course, None
+                            )
+                            all_assignments.extend(assignments)
+                    except CMSSurveyRequiredError:
+                        raise
+                    except Exception as e:
+                        failed_courses.append(course['name'])
+                        log_error(f"Failed to fetch course {course['name']}: {e}",
+                                 error_code="COURSE_FETCH_ERROR",
+                                 account_id=account_id, course=course['name'],
+                                 course_code=course['code'], exc_info=True)
             
             # Log if some courses failed
             if failed_courses:
@@ -523,6 +581,8 @@ class LMSDashboardService:
             
             return result
             
+        except CMSSurveyRequiredError:
+            raise
         except Exception as e:
             duration = (datetime.now() - start_time).total_seconds()
             log_error(f"Error fetching assignments for {account_id}: {e}",

@@ -100,3 +100,7 @@ staging-rollback/
 /architecture.md
 
 /testing-login-allowlist.txt
+
+# Generated Firebase Hosting static asset mirror (synced from app/static on deploy)
+/public/static/
+/public/favicon.ico

@@ -6,6 +6,7 @@ from flask_login import login_required, current_user
 from app.utils.enhanced_scraper import scraper_manager
 from app.utils.data_manager import data_manager
 from app.utils.session_auth import is_account_authenticated
+from app.utils.lms_logger import scraper_trace
 import requests
 from datetime import datetime, timedelta
 
@@ -49,9 +50,12 @@ def refresh_timetable():
                 'account_id': account_id
             }), 403
         
-        # Get scraper for this account
-        scraper = scraper_manager.get_scraper(active_account)
-        timetable_data = scraper.scrape_timetable(active_account.cms_username)
+        # Get scraper for this account under per-account single-flight lock
+        from app.services.lms_scraper_service import LMSScraperService
+        with LMSScraperService._get_account_lock(account_id):
+            with scraper_trace('timetable_refresh', account_id=account_id, route='/timetable/refresh'):
+                scraper = scraper_manager.get_scraper(active_account)
+                timetable_data = scraper.scrape_timetable(active_account.cms_username)
         if timetable_data and not timetable_data.get('error') and timetable_data.get('time_slots'):
             flash('Timetable data refreshed successfully!', 'success')
         elif timetable_data and not timetable_data.get('error'):
@@ -110,9 +114,12 @@ def scrape_timetable():
         # If no valid cached data, try to scrape fresh data
         logger.debug(f"Attempting to scrape fresh timetable data for {active_account.cms_username}")
         try:
-            # Get scraper for this account
-            scraper = scraper_manager.get_scraper(active_account)
-            fresh_timetable_data = scraper.scrape_timetable(active_account.cms_username)
+            # Get scraper for this account under per-account single-flight lock
+            from app.services.lms_scraper_service import LMSScraperService
+            with LMSScraperService._get_account_lock(active_account.account_id):
+                with scraper_trace('timetable_load', account_id=active_account.account_id, route='/timetable'):
+                    scraper = scraper_manager.get_scraper(active_account)
+                    fresh_timetable_data = scraper.scrape_timetable(active_account.cms_username)
             logger.debug(f"Scraped fresh timetable data: {fresh_timetable_data is not None}")
             
             if fresh_timetable_data and fresh_timetable_data.get('time_slots') and not fresh_timetable_data.get('error'):

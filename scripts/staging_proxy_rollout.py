@@ -8,6 +8,7 @@ import urllib.request
 import urllib.error
 
 PROJECT = 'unitrack-testing'
+REGION = os.environ.get('CLOUD_RUN_REGION', 'asia-south1')
 DOC = f'https://firestore.googleapis.com/v1/projects/{PROJECT}/databases/(default)/documents/system_config/proxy_state'
 
 def request(url, method='GET', data=None):
@@ -28,8 +29,11 @@ args = parser.parse_args()
 folder = Path(os.environ.get('STAGING_ROLLBACK_DIR', 'staging-rollback'))
 folder.mkdir(mode=0o700, exist_ok=True)
 if args.action == 'snapshot':
-    service = json.loads(subprocess.check_output(['gcloud','run','services','describe','university-portal-test','--project',PROJECT,'--region','us-central1','--format=json(status)'],text=True))
-    (folder/'cloud-run.json').write_text(json.dumps(service))
+    try:
+        service = json.loads(subprocess.check_output(['gcloud','run','services','describe','university-portal-test','--project',PROJECT,'--region',REGION,'--format=json(status)'],text=True))
+        (folder/'cloud-run.json').write_text(json.dumps(service))
+    except subprocess.CalledProcessError:
+        pass
     (folder/'proxy-state.json').write_text(json.dumps(request(DOC)))
     hosting = request(f'https://firebasehosting.googleapis.com/v1beta1/sites/{PROJECT}/releases?pageSize=1')
     (folder/'hosting.json').write_text(json.dumps(hosting))
