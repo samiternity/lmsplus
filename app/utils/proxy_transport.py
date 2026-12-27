@@ -234,10 +234,14 @@ def proxy_request(send, url, **kwargs):
     if not origin:
         raise ProxyConfigurationError("No authenticated proxy is configured for this destination.")
     parsed = urlsplit(url)
-    for _, configured_origin, path, _, key in _configured():
+    for provider, configured_origin, path, _, key in _configured():
         if origin == configured_origin and parsed.path == path:
             headers = CaseInsensitiveDict(kwargs.pop("headers", None) or {})
             headers[SERVICE_HEADER] = key
+            if provider == "SUPABASE" and "x-region" not in headers:
+                sb_region = os.environ.get("LMS_SUPABASE_REGION", "ap-south-1").strip()
+                if sb_region:
+                    headers["x-region"] = sb_region
             kwargs["allow_redirects"] = False
 
             use_h2 = (

@@ -1,3 +1,4 @@
+import os
 import time
 import logging
 from app.services.firestore_service import get_firestore_service
@@ -55,10 +56,15 @@ class FirestoreProxyManager:
         if self.fs.is_available():
             self.fs.save_document(self.collection, self.doc_id, state)
 
-    def get_worker(self, account_id: str) -> str:
+    def get_worker(self, account_id: str, *, prefer_primary: bool = False) -> str:
         """
-        Get the assigned worker for an account using consistent hashing.
-        Returns the worker URL, or raises an Exception if all are dead.
+        Get the assigned worker for an account.
+
+        When `prefer_primary` is True (default for LMS scraping unless
+        LMS_PROXY_SPLIT_TRAFFIC=true), always routes to the highest-priority
+        healthy provider in PROVIDERS order (Cloudflare first, then Supabase
+        ap-south-1, Vercel, Netlify, Val.town) with automatic circuit-breaker
+        failover. Otherwise uses consistent hashing across healthy workers.
         """
         state = self._get_state()
         configured = proxy_workers()
@@ -92,6 +98,13 @@ class FirestoreProxyManager:
             logger.error("ProxyManager: ALL proxy workers are currently dead!")
             # Fallback: Just try the first one and hope for the best.
             return workers[0]
+
+        if prefer_primary and os.environ.get("LMS_PROXY_SPLIT_TRAFFIC", "false").lower() != "true":
+            healthy_set = set(healthy_workers)
+            for w in configured:
+                if w in healthy_set:
+                    return w
+            return healthy_workers[0]
             
         # Consistent Hashing (Virtual Node Hash Ring)
         # We build a ring of virtual nodes based on the weight of each healthy worker.

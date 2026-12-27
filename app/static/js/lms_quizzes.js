@@ -9,10 +9,59 @@ document.addEventListener('DOMContentLoaded', function () {
     let coursePicker = null;
     let generation = 0;
     let controller = null;
+    let revalidateController = null;
     let pollTimer = null;
     let watchdog = null;
     let optionsLoaded = false;
     let retry = loadOptions;
+    const OPTIONS_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+    const OPTIONS_CACHE_KEY = window.ACTIVE_ACCOUNT_ID
+        ? `unitrack_lms_opts_v1:${window.ACTIVE_ACCOUNT_ID}:quizzes`
+        : null;
+
+    function readCachedOptions() {
+        if (!OPTIONS_CACHE_KEY || typeof localStorage === 'undefined') return null;
+        try {
+            const raw = localStorage.getItem(OPTIONS_CACHE_KEY);
+            if (!raw) return null;
+            const parsed = JSON.parse(raw);
+            if (!parsed || !Array.isArray(parsed.semesters) || !parsed.semesters.length) return null;
+            if (!Array.isArray(parsed.courses) || !parsed.courses.length) return null;
+            if (!parsed.ts || (Date.now() - parsed.ts) > OPTIONS_CACHE_TTL_MS) return null;
+            return parsed;
+        } catch {
+            return null;
+        }
+    }
+
+    function writeCachedOptions(semesters, courses) {
+        if (!OPTIONS_CACHE_KEY || typeof localStorage === 'undefined') return;
+        if (!Array.isArray(semesters) || !semesters.length) return;
+        try {
+            localStorage.setItem(OPTIONS_CACHE_KEY, JSON.stringify({
+                semesters,
+                courses: Array.isArray(courses) ? courses : [],
+                ts: Date.now(),
+            }));
+        } catch {}
+    }
+
+    function hydratePreloadedOptions(semesters, courses, {preserveIfSelected = false} = {}) {
+        if (!Array.isArray(semesters) || !semesters.length) return false;
+        if (preserveIfSelected && courseSelect.value) return true;
+        const semester = semesters[0].code;
+        populate(semesterSelect, semesterPicker, semesters, semester);
+        const list = Array.isArray(courses) ? courses : [];
+        populate(courseSelect, coursePicker, list);
+        enableCourses(Boolean(list.length));
+        optionsLoaded = true;
+        visibility('initialLoadingState', false);
+        visibility('connectionErrorState', false);
+        visibility('mainContent', true);
+        if (!list.length) empty('No Courses Found', 'No courses were found for this semester.');
+        else empty();
+        return true;
+    }
 
     if (window.TomSelect) {
         const settings = {create: false, controlInput: null, maxOptions: null, dropdownParent: 'body'};
@@ -53,6 +102,8 @@ document.addEventListener('DOMContentLoaded', function () {
         generation += 1;
         controller?.abort();
         controller = new AbortController();
+        revalidateController?.abort();
+        revalidateController = null;
         clearTimeout(pollTimer);
         stopBusy();
         announce();
@@ -160,15 +211,20 @@ document.addEventListener('DOMContentLoaded', function () {
             const semester = data.semesters[0].code;
             populate(semesterSelect, semesterPicker, data.semesters, semester);
             step(2);
-            // Fetch courses for the selected semester instead of assuming the initial page matches it.
-            const courses = await request('/lms/api/quizzes/courses', {semester}, token);
-            if (token !== generation) return;
-            populate(courseSelect, coursePicker, courses.courses || []);
-            enableCourses(Boolean(courses.courses?.length));
+            // Reuse courses returned on the default semester page when available; fall back to /courses otherwise.
+            let courseList = Array.isArray(data.courses) && data.courses.length ? data.courses : null;
+            if (!courseList) {
+                const courses = await request('/lms/api/quizzes/courses', {semester}, token);
+                if (token !== generation) return;
+                courseList = courses.courses || [];
+            }
+            populate(courseSelect, coursePicker, courseList);
+            enableCourses(Boolean(courseList.length));
+            writeCachedOptions(data.semesters, courseList);
             optionsLoaded = true;
             step(3);
             visibility('mainContent', true);
-            if (!courses.courses?.length) empty('No Courses Found', 'No courses were found for this semester.');
+            if (!courseList.length) empty('No Courses Found', 'No courses were found for this semester.');
         } catch (error) {
             if (token === generation && error.name !== 'AbortError') showError(error, true);
         } finally {
@@ -280,5 +336,39 @@ document.addEventListener('DOMContentLoaded', function () {
     byId('connectionRetryButton').addEventListener('click', loadOptions);
     window.addEventListener('pagehide', () => { begin(); });
     enableCourses(false);
-    if (!optionsLoaded) loadOptions();
+    const serverPreloaded = (
+        window.INITIAL_QUIZ_OPTIONS &&
+        Array.isArray(window.INITIAL_QUIZ_OPTIONS.semesters) &&
+        window.INITIAL_QUIZ_OPTIONS.semesters.length &&
+        Array.isArray(window.INITIAL_QUIZ_OPTIONS.courses) &&
+        window.INITIAL_QUIZ_OPTIONS.courses.length
+    ) ? window.INITIAL_QUIZ_OPTIONS : null;
+    const browserCached = serverPreloaded ? null : readCachedOptions();
+    if (serverPreloaded) {
+        writeCachedOptions(serverPreloaded.semesters, serverPreloaded.courses);
+        hydratePreloadedOptions(serverPreloaded.semesters, serverPreloaded.courses);
+    } else if (browserCached) {
+        hydratePreloadedOptions(browserCached.semesters, browserCached.courses);
+        // Silent background revalidation so stale tokens update without blocking the picker.
+        const initGen = generation;
+        revalidateController = new AbortController();
+        const bgSignal = revalidateController.signal;
+        (async () => {
+            try {
+                const url = new URL('/lms/api/quizzes/options', window.location.origin);
+                const resp = await fetch(url, {cache: 'no-store', signal: bgSignal});
+                if (!resp.ok) return;
+                const fresh = await resp.json();
+                if (fresh && fresh.success && Array.isArray(fresh.semesters) && fresh.semesters.length &&
+                    Array.isArray(fresh.courses) && fresh.courses.length) {
+                    writeCachedOptions(fresh.semesters, fresh.courses);
+                    if (generation === initGen && !courseSelect.value) {
+                        hydratePreloadedOptions(fresh.semesters, fresh.courses, {preserveIfSelected: true});
+                    }
+                }
+            } catch {}
+        })();
+    } else if (!optionsLoaded) {
+        loadOptions();
+    }
 });

@@ -142,8 +142,7 @@ def _check_attendance(user, account) -> tuple[int, object]:
         logger.info(f"[{account.account_id}] Skipping attendance — no CMS credentials")
         return 0, None
 
-    # ── Step 1: Initialize Scraper & Check Weekend Blackout ───────────────────
-    scraper = EnhancedCMSScraper(account)
+    # ── Step 1: Check Weekend Blackout Before Initializing Scraper ────────────
     try:
         from zoneinfo import ZoneInfo
         now_pk = datetime.now(ZoneInfo("Asia/Karachi"))
@@ -152,11 +151,9 @@ def _check_attendance(user, account) -> tuple[int, object]:
 
     if now_pk.weekday() >= 5:
         logger.info(f"[{account.account_id}] Skipping attendance — Weekend blackout active")
-        try:
-            scraper.login(account.cms_username, account.cms_password)
-        except Exception:
-            pass
-        return 0, scraper.session
+        return 0, None
+
+    scraper = EnhancedCMSScraper(account)
 
     soup = None
 

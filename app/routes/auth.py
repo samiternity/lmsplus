@@ -230,7 +230,12 @@ def login():
         )
 
         with scraper_manager.credential_scraper(username, password, target_institute) as scraper:
-            atomic_bundle = scraper.scrape_full_sync_atomic(username, password, institute_id=target_institute)
+            atomic_bundle = scraper.scrape_full_sync_atomic(
+                username,
+                password,
+                institute_id=target_institute,
+                include_lms_gateway=not bool(user_obj),
+            )
 
         cms_auth_result = None
         if atomic_bundle and atomic_bundle.get('cms_down'):
@@ -314,9 +319,9 @@ def login():
                     prof_html = atomic_bundle.get('html', {}).get('profile') if isinstance(atomic_bundle.get('html'), dict) else None
                     if prof_html:
                         try:
-                            from bs4 import BeautifulSoup
+                            from app.cms_scraper import _make_soup
                             scraper = scraper_manager.get_scraper(user_obj.cms_account)
-                            soup = BeautifulSoup(prof_html, 'html.parser')
+                            soup = _make_soup(prof_html)
                             extracted_profile = scraper.parse_profile(soup)
                             if extracted_profile and extracted_profile.get('name'):
                                 user_obj.cms_account.update_student_name(extracted_profile['name'])

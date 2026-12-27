@@ -30,7 +30,7 @@ def test_credentials_are_bound_to_configured_proxy_origin_and_path(monkeypatch):
 
     proxy_request(send, url, allow_redirects=True, headers={"Cookie": "fixture"})
     send.assert_called_once_with(
-        url, allow_redirects=False, headers={"Cookie": "fixture", "X-LMS-Proxy-Key": KEY.hex()}
+        url, allow_redirects=False, headers={"Cookie": "fixture", "X-LMS-Proxy-Key": KEY.hex(), "x-region": "ap-south-1"}
     )
     for invalid in (url.replace("own-proxy", "other"), url.replace("/proxy?", "/other?"),
                     url.replace("https://", "https://user@"), url.replace("https://", "http://")):

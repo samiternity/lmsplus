@@ -4,7 +4,11 @@ logger = logging.getLogger(__name__)
 
 from flask import Blueprint, render_template, request, session, flash, redirect, url_for, jsonify
 from flask_login import login_required, current_user
-from app.utils.enhanced_scraper import scraper_manager
+from app.utils.enhanced_scraper import (
+    scraper_manager,
+    attendance_verified_age_seconds,
+    mark_attendance_verified,
+)
 from app.utils.data_manager import data_manager
 from app.utils.session_auth import is_account_authenticated
 from app.utils.lms_logger import scraper_trace
@@ -210,8 +214,12 @@ def attendance():
         
         # If no cached data, try to scrape fresh data
         if not attendance_data:
+            from app.services.lms_scraper_service import LMSScraperService
+            from app.utils.lms_logger import scraper_trace
             scraper = scraper_manager.get_scraper(active_account)
-            attendance_data = scraper.scrape_attendance(active_account.cms_username)
+            with scraper_trace('attendance_cold_load', account_id=account_id, route='/attendance'):
+                with LMSScraperService._get_account_lock(account_id):
+                    attendance_data = scraper.scrape_attendance(active_account.cms_username)
             
             if attendance_data and 'courses' in attendance_data and not attendance_data.get('error'):
                 attendance_data = normalize_attendance_policy_metrics(attendance_data)
@@ -312,9 +320,11 @@ def refresh_attendance():
                 'account_id': account_id
             }), 403
         
-        with scraper_trace('attendance_refresh', account_id=account_id, route='/attendance/refresh'):
-            scraper = scraper_manager.get_scraper(active_account)
-            attendance_data = scraper.scrape_attendance(active_account.cms_username)
+        from app.services.lms_scraper_service import LMSScraperService
+        with LMSScraperService._get_account_lock(account_id):
+            with scraper_trace('attendance_refresh', account_id=account_id, route='/attendance/refresh'):
+                scraper = scraper_manager.get_scraper(active_account)
+                attendance_data = scraper.scrape_attendance(active_account.cms_username)
         
         if attendance_data and 'courses' in attendance_data and not attendance_data.get('error'):
             flash('Attendance data refreshed successfully!', 'success')
@@ -489,7 +499,11 @@ def attendance_summary(code):
         # If attendance data or this specific course is missing from cached snapshot, fetch fresh from CMS
         if not course:
             logger.debug(f"Course {code} missing in cached snapshot for {account_id}, fetching fresh from CMS...")
-            fresh_att = scraper.scrape_attendance(active_account.cms_username)
+            from app.services.lms_scraper_service import LMSScraperService
+            from app.utils.lms_logger import scraper_trace
+            with scraper_trace('attendance_summary_missing_course', account_id=account_id, route='/attendance/summary'):
+                with LMSScraperService._get_account_lock(account_id):
+                    fresh_att = scraper.scrape_attendance(active_account.cms_username)
             if fresh_att and 'courses' in fresh_att:
                 attendance_data = fresh_att
                 courses = attendance_data.get('courses', [])
@@ -536,15 +550,17 @@ def attendance_summary(code):
 
         detail_url = course.get('detail_url')
 
-        # Fetch the summary using atomic edge macro priority
-        with scraper_trace('attendance_summary', account_id=account_id, route='/attendance/summary') as trace:
-            trace.set_fields(course=code, force_refresh=force_refresh)
-            summary = scraper.scrape_attendance_summary(
-                detail_url=detail_url,
-                username=active_account.cms_username,
-                password=active_account.cms_password,
-                course_code=code
-            )
+        # Fetch the summary using atomic edge macro priority under per-account single-flight lock
+        from app.services.lms_scraper_service import LMSScraperService
+        with LMSScraperService._get_account_lock(account_id):
+            with scraper_trace('attendance_summary', account_id=account_id, route='/attendance/summary') as trace:
+                trace.set_fields(course=code, force_refresh=force_refresh)
+                summary = scraper.scrape_attendance_summary(
+                    detail_url=detail_url,
+                    username=active_account.cms_username,
+                    password=active_account.cms_password,
+                    course_code=code
+                )
 
         if summary is not None and summary not in ["STALE_TOKEN", "EXPIRED"]:
             _summary_cache[cache_key] = (summary, now_ts)
@@ -695,14 +711,18 @@ def _parse_snapshot_age_seconds(last_updated_str) -> float:
         return float('inf')
 
 
-def _snapshot_age_seconds(prev_snapshot: dict, unified: dict) -> float:
-    """Return age in seconds of the freshest attendance snapshot timestamp."""
+def _snapshot_age_seconds(prev_snapshot: dict, unified: dict, account_id: str = None) -> float:
+    """Return age in seconds of the freshest attendance snapshot or verified CMS check."""
     candidates = [
         (prev_snapshot or {}).get('last_updated'),
         (prev_snapshot or {}).get('scraped_at'),
         (unified or {}).get('last_updated'),
     ]
     ages = [_parse_snapshot_age_seconds(ts) for ts in candidates if ts]
+    if account_id:
+        verified_age = attendance_verified_age_seconds(account_id)
+        if verified_age < float('inf'):
+            ages.append(verified_age)
     return min(ages) if ages else float('inf')
 
 
@@ -749,7 +769,7 @@ def background_refresh_attendance():
 
         unified = data_manager.get_unified_dashboard(account_id) or {}
         prev_snapshot = unified.get('attendance_snapshot') or {}
-        age_seconds = _snapshot_age_seconds(prev_snapshot, unified)
+        age_seconds = _snapshot_age_seconds(prev_snapshot, unified, account_id=account_id)
 
         force = request.args.get('force', 'false').lower() == 'true'
         if not force and prev_snapshot.get('courses') and age_seconds < threshold_seconds:
@@ -782,7 +802,7 @@ def background_refresh_attendance():
             if not force:
                 refreshed_unified = data_manager.get_unified_dashboard(account_id) or {}
                 refreshed_snap = refreshed_unified.get('attendance_snapshot') or {}
-                refreshed_age = _snapshot_age_seconds(refreshed_snap, refreshed_unified)
+                refreshed_age = _snapshot_age_seconds(refreshed_snap, refreshed_unified, account_id=account_id)
                 if refreshed_snap.get('courses') and refreshed_age < threshold_seconds:
                     return jsonify({
                         'success': True,
@@ -800,6 +820,7 @@ def background_refresh_attendance():
         if not fresh_data or 'courses' not in fresh_data or fresh_data.get('error'):
             return jsonify({'success': False, 'refreshed': False, 'error': 'CMS refresh unavailable'}), 200
 
+        mark_attendance_verified(account_id)
         fresh_data = normalize_attendance_policy_metrics(fresh_data)
         new_fp = _attendance_fingerprint(fresh_data)
         changed = new_fp != prev_fp

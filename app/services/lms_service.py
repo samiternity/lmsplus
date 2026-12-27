@@ -345,10 +345,14 @@ class LMSService:
 
     def get_cached_options(self, account_id: str, kind: str) -> Optional[Dict[str, Any]]:
         """Non-blocking lookup for cached semester/course dropdown options (0 upstream calls)."""
-        if not account_id or kind not in ('assignments', 'lecture_notes'):
+        if not account_id or kind not in ('assignments', 'lecture_notes', 'quizzes'):
             return None
-        cache_key = f"{kind}_options:{account_id}"
-        cached = self._memory_cache.get(cache_key)
+        if kind == 'quizzes':
+            cache_key = self._get_cache_key(account_id, 'quizzes_options')
+            cached = self._memory_cache.get(cache_key) or self._memory_cache.get(f"quizzes_options:{account_id}")
+        else:
+            cache_key = f"{kind}_options:{account_id}"
+            cached = self._memory_cache.get(cache_key)
         if not cached:
             return None
         expires_at, options = cached
@@ -1295,8 +1299,16 @@ class LMSService:
             account_id: Account ID
         """
         try:
-            # Clear memory cache
-            keys_to_remove = [key for key in self._memory_cache.keys() if key.startswith(f"{account_id}:")]
+            # Clear memory cache (both account-prefixed entries and options caches)
+            options_keys = {
+                f"assignments_options:{account_id}",
+                f"lecture_notes_options:{account_id}",
+                f"quizzes_options:{account_id}",
+            }
+            keys_to_remove = [
+                key for key in self._memory_cache.keys()
+                if key.startswith(f"{account_id}:") or key in options_keys
+            ]
             for key in keys_to_remove:
                 del self._memory_cache[key]
             
@@ -1319,9 +1331,12 @@ class LMSService:
             account_id: Account ID
         """
         try:
-            # Clear memory cache for assignments
-            keys_to_remove = [key for key in self._memory_cache.keys() 
-                             if key.startswith(f"{account_id}:assignments")]
+            # Clear memory cache for assignments (including assignments_options)
+            assignments_opts_key = f"assignments_options:{account_id}"
+            keys_to_remove = [
+                key for key in self._memory_cache.keys()
+                if key.startswith(f"{account_id}:assignments") or key == assignments_opts_key
+            ]
             for key in keys_to_remove:
                 del self._memory_cache[key]
             

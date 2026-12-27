@@ -170,3 +170,143 @@ test('initial failure can retry; native select fallback works without Tom Select
     await h.change('courseSelect', 'Fall=-course');
     assert.equal(h.node('quizzesTableBody').children.length, 1);
 });
+
+test('reuses default-semester courses from /options without an extra /courses call', async () => {
+    // Build a custom harness whose /options includes courses
+    const nodes = new Map();
+    const node = id => { if (!nodes.has(id)) nodes.set(id, new Element()); return nodes.get(id); };
+    let onReady;
+    const calls = [];
+    const context = vm.createContext({URL, DOMException, AbortController, console,
+        document: {addEventListener: (name, fn) => { onReady = fn; }, getElementById: node,
+            createElement: tag => new Element(tag), createTextNode: text => ({textContent: text})},
+        window: {location: {origin: 'https://quiz.test'}, TomSelect: null, addEventListener() {}},
+        setTimeout: () => 1, clearTimeout: () => {},
+        fetch: async url => {
+            calls.push(url.pathname);
+            if (url.pathname.endsWith('/options')) {
+                return {ok: true, json: async () => ({
+                    success: true,
+                    semesters: [{code: 'Fall=', name: 'Fall-2026'}],
+                    courses: [{code: 'C1', name: 'Networks'}],
+                })};
+            }
+            assert.fail(`Unexpected fetch: ${url.pathname}`);
+        }
+    });
+    vm.runInContext(source, context);
+    onReady(); await tick();
+    assert.deepEqual(calls, ['/lms/api/quizzes/options']);
+    assert.equal(node('semesterSelect').value, 'Fall=');
+    assert.equal(node('courseSelect').disabled, false);
+    assert.equal(node('mainContent').style.display, 'block');
+});
+
+test('server-preloaded INITIAL_QUIZ_OPTIONS hydrates picker with zero network calls', async () => {
+    const nodes = new Map();
+    const node = id => { if (!nodes.has(id)) nodes.set(id, new Element()); return nodes.get(id); };
+    let onReady;
+    const calls = [];
+    const context = vm.createContext({URL, DOMException, AbortController, console,
+        document: {addEventListener: (name, fn) => { onReady = fn; }, getElementById: node,
+            createElement: tag => new Element(tag), createTextNode: text => ({textContent: text})},
+        window: {
+            location: {origin: 'https://quiz.test'},
+            TomSelect: null,
+            ACTIVE_ACCOUNT_ID: 'acc-1',
+            INITIAL_QUIZ_OPTIONS: {
+                semesters: [{code: 'Fall=', name: 'Fall-2026'}],
+                courses: [{code: 'C1', name: 'Networks'}],
+            },
+            addEventListener() {}
+        },
+        setTimeout: () => 1, clearTimeout: () => {},
+        fetch: async url => { calls.push(url.pathname); assert.fail('Should not fetch when preloaded'); }
+    });
+    vm.runInContext(source, context);
+    onReady(); await tick();
+    assert.deepEqual(calls, []);
+    assert.equal(node('semesterSelect').value, 'Fall=');
+    assert.equal(node('courseSelect').disabled, false);
+    assert.equal(node('mainContent').style.display, 'block');
+    assert.equal(node('initialLoadingState').style.display, 'none');
+});
+
+test('localStorage hydration revalidates silently without clobbering a user semester switch', async () => {
+    const nodes = new Map();
+    const node = id => { if (!nodes.has(id)) nodes.set(id, new Element()); return nodes.get(id); };
+    let onReady;
+    const store = new Map();
+    const cacheKey = 'unitrack_lms_opts_v1:acc-race:quizzes';
+    store.set(cacheKey, JSON.stringify({
+        semesters: [
+            {code: 'Spring26=', name: 'Spring 2026'},
+            {code: 'Fall25=', name: 'Fall 2025'},
+        ],
+        courses: [{code: 'C1', name: 'Networks'}],
+        ts: Date.now(),
+    }));
+    const localStorageMock = {
+        getItem: k => store.has(k) ? store.get(k) : null,
+        setItem: (k, v) => store.set(k, v),
+    };
+    let resolveBgOptions;
+    let bgSignal = null;
+    const calls = [];
+    const context = vm.createContext({URL, DOMException, AbortController, console,
+        localStorage: localStorageMock,
+        document: {addEventListener: (name, fn) => { onReady = fn; }, getElementById: node,
+            createElement: tag => new Element(tag), createTextNode: text => ({textContent: text})},
+        window: {
+            location: {origin: 'https://quiz.test'},
+            TomSelect: null,
+            ACTIVE_ACCOUNT_ID: 'acc-race',
+            addEventListener() {}
+        },
+        setTimeout: () => 1, clearTimeout: () => {},
+        fetch: async (url, opts) => {
+            calls.push(url.pathname);
+            if (url.pathname.endsWith('/options')) {
+                bgSignal = opts?.signal || null;
+                return new Promise(resolve => { resolveBgOptions = resolve; });
+            }
+            if (url.pathname.endsWith('/courses')) {
+                return {ok: true, json: async () => ({
+                    success: true,
+                    courses: [{code: 'OLD1', name: 'Operating Systems'}],
+                })};
+            }
+            assert.fail(`Unexpected fetch: ${url.pathname}`);
+        }
+    });
+    vm.runInContext(source, context);
+    onReady();
+    await tick();
+
+    // Immediately hydrated from localStorage
+    assert.equal(node('semesterSelect').value, 'Spring26=');
+    assert.equal(node('mainContent').style.display, 'block');
+    assert.deepEqual(calls, ['/lms/api/quizzes/options']);
+
+    // User switches semester while background /options revalidation is still in flight
+    node('semesterSelect').value = 'Fall25=';
+    node('semesterSelect').events.change();
+    await tick();
+
+    assert.ok(bgSignal && bgSignal.aborted, 'Background revalidation should abort when user changes semester');
+    assert.equal(node('semesterSelect').value, 'Fall25=');
+    assert.deepEqual(node('courseSelect').children.map(o => o.value), ['', 'OLD1']);
+
+    // Even if a non-aborted background response resolves late, generation guard prevents clobbering
+    resolveBgOptions({ok: true, json: async () => ({
+        success: true,
+        semesters: [{code: 'Spring26=', name: 'Spring 2026'}],
+        courses: [{code: 'C-FRESH', name: 'Fresh Course'}],
+    })});
+    await tick();
+
+    assert.equal(node('semesterSelect').value, 'Fall25=');
+    assert.deepEqual(node('courseSelect').children.map(o => o.value), ['', 'OLD1']);
+    // Cache is still updated in localStorage for future visits
+    assert.match(store.get(cacheKey), /C-FRESH/);
+});
