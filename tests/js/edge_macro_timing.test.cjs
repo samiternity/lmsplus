@@ -328,7 +328,7 @@ for (const [name, source] of [['Worker', workerSource], ['Supabase', supabaseSou
     const resp = await macroRequest(handle, {
       action: 'lms_all_assignments',
       lms_cookies: {PHPSESSID: 'warm-php-1'},
-      concurrency: 2
+      concurrency: 3
     });
     assert.equal(resp.status, 200);
     const data = await resp.json();

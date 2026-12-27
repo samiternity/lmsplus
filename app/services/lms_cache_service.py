@@ -573,6 +573,22 @@ class LMSCacheService:
 _cache_service: Optional[LMSCacheService] = None
 
 
+def init_cache_service(
+    cache_dir: str = "app/data/cache",
+    max_memory_entries: int = 1000,
+    enable_disk_cache: bool = True,
+    enable_stale_while_revalidate: bool = True,
+) -> LMSCacheService:
+    """Initialize and register the global cache service singleton."""
+    global _cache_service
+    if _cache_service is None:
+        _cache_service = LMSCacheService(cache_dir=cache_dir)
+    _cache_service.max_memory_entries = max_memory_entries
+    _cache_service.enable_disk_cache = enable_disk_cache
+    _cache_service.enable_stale_while_revalidate = enable_stale_while_revalidate
+    return _cache_service
+
+
 def get_cache_service() -> LMSCacheService:
     """Get or create global cache service instance"""
     global _cache_service

@@ -930,7 +930,7 @@ async function handleMacroRequest(payload, edgeColo = null) {
     const courses = extractSelectOptions(optionsRes.html, "courseId").slice(0, 25);
     const latestSemester = semesters.length > 0 ? semesters[0].code : "";
 
-    let concurrency = Math.max(1, Math.min(2, Number(payload.concurrency) || 2));
+    let concurrency = Math.max(1, Math.min(3, Number(payload.concurrency) || 3));
     const staggerMs = payload.stagger_ms !== undefined && Number.isFinite(Number(payload.stagger_ms))
       ? Math.max(0, Math.min(300, Number(payload.stagger_ms)))
       : 75;

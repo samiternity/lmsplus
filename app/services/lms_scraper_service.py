@@ -468,10 +468,10 @@ class LMSScraperService:
         from app.routes.auth import resolve_institute_id
         target_inst = resolve_institute_id(cms_username, getattr(cms_account, 'institute_id', None))
         try:
-            batch_concurrency = int(os.environ.get("LMS_BATCH_CONCURRENCY", "2"))
+            batch_concurrency = int(os.environ.get("LMS_BATCH_CONCURRENCY", "3"))
         except ValueError:
-            batch_concurrency = 2
-        batch_concurrency = max(1, min(2, batch_concurrency))
+            batch_concurrency = 3
+        batch_concurrency = max(1, min(3, batch_concurrency))
 
         macro_data = None
         target_session = self._configure_session(requests.Session(), account_id)

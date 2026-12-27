@@ -4,12 +4,32 @@
       "target": "production",
       "public": "public",
       "ignore": ["firebase.json", "**/.*", "**/node_modules/**"],
+      "headers": [
+        {
+          "source": "/static/**",
+          "headers": [
+            {
+              "key": "Cache-Control",
+              "value": "public, max-age=86400, stale-while-revalidate=604800"
+            }
+          ]
+        },
+        {
+          "source": "/favicon.ico",
+          "headers": [
+            {
+              "key": "Cache-Control",
+              "value": "public, max-age=86400, stale-while-revalidate=604800"
+            }
+          ]
+        }
+      ],
       "rewrites": [
         {
           "source": "**",
           "run": {
             "serviceId": "university-portal",
-            "region": "us-central1"
+            "region": "asia-south1"
           }
         }
       ]
@@ -18,12 +38,32 @@
       "target": "testing",
       "public": "public",
       "ignore": ["firebase.json", "**/.*", "**/node_modules/**"],
+      "headers": [
+        {
+          "source": "/static/**",
+          "headers": [
+            {
+              "key": "Cache-Control",
+              "value": "public, max-age=86400, stale-while-revalidate=604800"
+            }
+          ]
+        },
+        {
+          "source": "/favicon.ico",
+          "headers": [
+            {
+              "key": "Cache-Control",
+              "value": "public, max-age=86400, stale-while-revalidate=604800"
+            }
+          ]
+        }
+      ],
       "rewrites": [
         {
           "source": "**",
           "run": {
             "serviceId": "university-portal-test",
-            "region": "us-central1"
+            "region": "asia-south1"
           }
         }
       ]

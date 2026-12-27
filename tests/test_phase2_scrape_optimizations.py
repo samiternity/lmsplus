@@ -235,6 +235,7 @@ def test_scrape_all_current_assignments_atomic_warm_hit_and_single_course_retry(
     assert result is not None
     assert result["used_warm_lms"] is True
     assert captured_payloads[0]["action"] == "lms_all_assignments"
+    assert captured_payloads[0]["concurrency"] == 3
     assert captured_payloads[0]["lms_cookies"] == {"PHPSESSID": "warm-php-123"}
     assert captured_payloads[0]["skip_cms_dashboard"] is True
     # Warm hit skips Firestore session write
@@ -803,3 +804,26 @@ def test_account_lock_acquired_across_cms_routes_and_lms_session_warm():
             r_warm = client.post("/lms/api/session/warm")
             assert r_warm.status_code == 200
             assert ("enter", account_id) in lock_events
+
+
+def test_create_app_skips_local_disk_migration_when_firestore_enabled(monkeypatch):
+    import app.config as cfg_mod
+    from app import create_app
+    from app.models.account import account_manager
+    from app.services import lms_cache_service
+
+    monkeypatch.setenv("APP_ENV", "testing")
+    monkeypatch.setenv("USE_FIRESTORE", "true")
+    monkeypatch.setenv("SECRET_KEY", "test-secret-key-for-cold-start-check")
+    monkeypatch.setenv("LMS_MCP_ENABLED", "false")
+    monkeypatch.setattr(cfg_mod, "_config", None)
+    monkeypatch.setattr(lms_cache_service, "_cache_service", None)
+
+    with patch.object(account_manager, "migrate_existing_accounts_for_lms") as mock_mig, \
+         patch.object(account_manager, "verify_lms_compatibility") as mock_compat:
+        flask_app = create_app()
+
+    mock_mig.assert_not_called()
+    mock_compat.assert_not_called()
+    assert flask_app.cache_service is lms_cache_service.get_cache_service()
+    monkeypatch.setattr(cfg_mod, "_config", None)
