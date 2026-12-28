@@ -2636,7 +2636,7 @@ export default {
       || target.search
       || target.hash
       || !allowedHost
-      || target.pathname !== '/healthz'
+      || (target.pathname !== '/ping' && target.pathname !== '/healthz')
     ) {
       return;
     }

@@ -37,15 +37,15 @@ test('Worker scheduled keep-warm pings valid https /healthz URLs via waitUntil',
   assert.equal(calls[0].opts.method, 'GET');
   assert.equal(calls[0].opts.redirect, 'manual');
 
-  // Also allow *.run.app/healthz
+  // Also allow https://lmsplus.xyz/ping and https://university-portal*.run.app/ping
   calls.length = 0;
   await worker.scheduled(
     {cron: '*/12 * * * *'},
-    {KEEPWARM_URL: 'https://university-portal-xyz.a.run.app/healthz'},
+    {KEEPWARM_URL: 'https://university-portal-xyz.a.run.app/ping'},
     {}
   );
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].url, 'https://university-portal-xyz.a.run.app/healthz');
+  assert.equal(calls[0].url, 'https://university-portal-xyz.a.run.app/ping');
 });
 
 test('Worker scheduled keep-warm ignores missing, non-HTTPS, wrong-path, or off-allowlist URLs', async () => {

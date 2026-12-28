@@ -54,9 +54,10 @@ def test_healthz_endpoint_zero_firestore_and_exempt():
 
     with patch("app.models.account.User.get", side_effect=AssertionError("User.get must not run")), \
          patch("app.utils.enhanced_scraper.scraper_manager.get_sync_status", side_effect=AssertionError("get_sync_status must not run")):
-        resp = client.get("/healthz")
-    assert resp.status_code == 200
-    assert resp.get_data(as_text=True) == "ok"
+        for path in ("/ping", "/healthz"):
+            resp = client.get(path)
+            assert resp.status_code == 200
+            assert resp.get_data(as_text=True) == "ok"
 
 
 def test_lazy_asgi_wrapper_routes_web_directly_and_inits_mcp_on_demand():

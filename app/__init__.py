@@ -18,6 +18,7 @@ def create_app():
     def site_icon():
         return app.send_static_file('logo-transparent.png')
 
+    @app.get('/ping')
     @app.get('/healthz')
     def healthz():
         return ('ok', 200, {'Content-Type': 'text/plain', 'Cache-Control': 'no-store'})
@@ -201,7 +202,7 @@ def create_app():
     # Store cms_id in flask.g for logger and register enrollment mapping (0 Firestore reads)
     @app.before_request
     def set_cms_id_in_context():
-        if request.path == '/healthz' or request.path.startswith('/static/'):
+        if request.path in ('/ping', '/healthz') or request.path.startswith('/static/'):
             return
         from flask import g
         from flask_login import current_user
