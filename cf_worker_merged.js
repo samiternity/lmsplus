@@ -2613,5 +2613,54 @@ export default {
         ? new Response(err.message, {status: err.status})
         : new Response("Upstream request failed.", {status: 502});
     }
+  },
+
+  async scheduled(event, env, ctx) {
+    const rawUrl = String(env?.KEEPWARM_URL || '').trim();
+    if (!rawUrl) return;
+    let target;
+    try {
+      target = new URL(rawUrl);
+    } catch {
+      return;
+    }
+    const host = target.hostname.toLowerCase();
+    const allowedHost = host === 'lmsplus.xyz'
+      || host === 'www.lmsplus.xyz'
+      || (host.startsWith('university-portal') && host.endsWith('.run.app'));
+    if (
+      target.protocol !== 'https:'
+      || target.username
+      || target.password
+      || target.port
+      || target.search
+      || target.hash
+      || !allowedHost
+      || (target.pathname !== '/ping' && target.pathname !== '/healthz')
+    ) {
+      return;
+    }
+    const ping = (async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      try {
+        const res = await fetch(target.href, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: controller.signal,
+          headers: { 'User-Agent': 'UniTrack-KeepWarm/1.0' }
+        });
+        await res.body?.cancel().catch(() => {});
+      } catch (err) {
+        console.warn('Keep-warm ping failed', err?.name || String(err));
+      } finally {
+        clearTimeout(timer);
+      }
+    })();
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      ctx.waitUntil(ping);
+    } else {
+      await ping;
+    }
   }
 };

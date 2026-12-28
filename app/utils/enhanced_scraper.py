@@ -903,6 +903,17 @@ class MultiAccountScraperManager:
         self._lms_workers = {}
         self._survey_events = {}
         self._lock = threading.Lock()
+
+    def has_active_sync(self, account_id: str) -> bool:
+        """Pure in-memory check for an active sync thread or syncing status (0 Firestore reads)."""
+        with self._lock:
+            thread = self._active_threads.get(account_id)
+            if thread is not None and thread.is_alive():
+                return True
+            status = self._active_sync_status.get(account_id)
+            if status and status.get('is_syncing'):
+                return True
+        return False
     
     def get_sync_status(self, account_id: str) -> dict:
         """Get live sync status for an account (thread-safe, memory first, then disk)"""

@@ -390,6 +390,7 @@ def refresh_all_cms_data():
             active_account,
             data_types=['profile', 'timetable', 'attendance', 'community_service', 'gpa', 'assignments']
         )
+        session['sync_in_progress'] = True
         
         if is_ajax:
             return jsonify({'success': True, 'is_syncing': True, 'message': 'Refresh started'})
@@ -418,6 +419,7 @@ def sync_screen():
     
     # Tab Abandonment Guard: if sync done and profile exists, redirect to dashboard
     if not sync_status.get('is_syncing') and profile_data and not profile_data.get('sync_failed'):
+        session.pop('sync_in_progress', None)
         return redirect(url_for('main.dashboard'))
         
     # Auto-recovery: if user lands here with no active sync and never started, trigger sync
@@ -427,6 +429,7 @@ def sync_screen():
                 fresh_user.cms_account,
                 data_types=['profile', 'timetable', 'attendance', 'community_service', 'gpa', 'assignments']
             )
+            session['sync_in_progress'] = True
             sync_status = scraper_manager.get_sync_status(account_id)
         except Exception as e:
             logger.warning(f"Failed to auto-start sync for {account_id}: {e}")

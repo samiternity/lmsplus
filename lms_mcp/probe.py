@@ -29,26 +29,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 import zlib
 
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from mcp import types
-from mcp.server import MCPServer
-from mcp.server.transport_security import TransportSecuritySettings
-from starlette.applications import Starlette
-from starlette.responses import JSONResponse, Response
-from starlette.routing import Mount, Route
-
-from lms_mcp.fixtures import MIME_TYPES, QUESTION, diagram_png, document_bytes
-
-
-def checked_origin(value):
-    parsed = urlsplit(value)
-    local = parsed.hostname in ("localhost", "127.0.0.1", "[::1]", "::1")
-    if (parsed.scheme != "https" and not (local and parsed.scheme == "http")) or (
-        not parsed.netloc or parsed.username or parsed.password or parsed.query
-        or parsed.fragment or parsed.path not in ("", "/")
-    ):
-        raise ValueError("Probe origins must be HTTPS origins without paths or credentials")
-    return value.rstrip("/")
+from lms_mcp.core import checked_origin
 
 
 @dataclass(frozen=True)
@@ -88,6 +69,8 @@ class ProbeSettings:
 
 
 def issue_file_token(case, key, now=None):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from lms_mcp.fixtures import MIME_TYPES
     if case not in MIME_TYPES:
         raise ValueError("Unknown test document")
     issued = int(time.time() if now is None else now)
@@ -98,6 +81,8 @@ def issue_file_token(case, key, now=None):
 
 
 def read_file_token(token, key, now=None):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from lms_mcp.fixtures import MIME_TYPES
     try:
         if not isinstance(token, str) or len(token) > 2048:
             raise ValueError()
@@ -120,6 +105,15 @@ def read_file_token(token, key, now=None):
 
 
 def build_probe(settings):
+    from mcp import types
+    from mcp.server import MCPServer
+    from mcp.server.transport_security import TransportSecuritySettings
+    from starlette.applications import Starlette
+    from starlette.responses import JSONResponse, Response
+    from starlette.routing import Mount, Route
+
+    from lms_mcp.fixtures import MIME_TYPES, QUESTION, diagram_png, document_bytes
+
     server = MCPServer(
         "LMS+ private file-ingestion probe",
         log_level="WARNING",

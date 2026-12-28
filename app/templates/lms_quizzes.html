@@ -163,8 +163,16 @@
 
 
 {% block extra_css %}
+{% if load_via_ajax and not initial_options %}
+<script>
+    window.__EARLY_QUIZ_OPTIONS__ = fetch('/lms/api/quizzes/options', { credentials: 'same-origin', cache: 'no-store' })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .catch(function () { return null; });
+</script>
+{% endif %}
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
 <link href="https://cdn.jsdelivr.net/npm/tom-select@2.2.2/dist/css/tom-select.css" rel="stylesheet">
-<script src="https://cdn.jsdelivr.net/npm/tom-select@2.2.2/dist/js/tom-select.complete.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/tom-select@2.2.2/dist/js/tom-select.complete.min.js" defer></script>
 <link href="{{ url_for('static', filename='css/lms_quizzes.css') }}" rel="stylesheet">
 {% endblock %}
 
@@ -173,5 +181,5 @@
     window.ACTIVE_ACCOUNT_ID = {{ (active_account_id or '') | tojson }};
     window.INITIAL_QUIZ_OPTIONS = {{ (initial_options or None) | tojson }};
 </script>
-<script src="{{ url_for('static', filename='js/lms_quizzes.js') }}?v=2" fetchpriority="high"></script>
+<script src="{{ url_for('static', filename='js/lms_quizzes.js') }}?v=3" fetchpriority="high"></script>
 {% endblock %}

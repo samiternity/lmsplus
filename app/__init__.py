@@ -1,6 +1,7 @@
 from flask import Flask, request, jsonify, flash, redirect, url_for
 from flask_login import LoginManager
 import os
+import threading
 from secrets import token_hex
 import logging
 from app.config import load_environment, get_config
@@ -17,6 +18,11 @@ def create_app():
     @app.get('/favicon.ico')
     def site_icon():
         return app.send_static_file('logo-transparent.png')
+
+    @app.get('/ping')
+    @app.get('/healthz')
+    def healthz():
+        return ('ok', 200, {'Content-Type': 'text/plain', 'Cache-Control': 'no-store'})
     
     from werkzeug.middleware.proxy_fix import ProxyFix
     app.wsgi_app = ProxyFix(
@@ -171,18 +177,46 @@ def create_app():
         from lms_mcp.core import ConnectorSettings
         connector_settings = ConnectorSettings.from_environment()
     if connector_settings:
-        from lms_mcp.runtime import build_runtime
+        import threading
         from app.routes.assignment_connector import connector_bp
-        app.extensions['lms_mcp'] = build_runtime(connector_settings, app.config['TESTING_LOGIN_ALLOWLIST'])
+
+        _mcp_lock = threading.Lock()
+        allowlist = app.config['TESTING_LOGIN_ALLOWLIST']
+
+        def _load_lms_mcp():
+            existing = app.extensions.get('lms_mcp')
+            if existing is not None:
+                return existing
+            with _mcp_lock:
+                existing = app.extensions.get('lms_mcp')
+                if existing is not None:
+                    return existing
+                from lms_mcp.runtime import build_runtime
+                runtime = build_runtime(connector_settings, allowlist)
+                app.extensions['lms_mcp'] = runtime
+                return runtime
+
+        app.extensions['lms_mcp_settings'] = connector_settings
+        app.extensions['lms_mcp_loader'] = _load_lms_mcp
         app.register_blueprint(connector_bp)
     
-    # Store cms_id in flask.g for logger
+    # Store cms_id in flask.g for logger and register enrollment mapping (0 Firestore reads)
     @app.before_request
     def set_cms_id_in_context():
+        if request.path in ('/ping', '/healthz') or request.path.startswith('/static/'):
+            return
         from flask import g
         from flask_login import current_user
         if current_user.is_authenticated and current_user.cms_account:
             g.cms_id = current_user.cms_account.cms_username
+            try:
+                from app.utils.lms_logger import register_account_enrollment
+                register_account_enrollment(
+                    current_user.cms_account.account_id,
+                    current_user.cms_account.cms_username,
+                )
+            except Exception:
+                pass
         else:
             g.cms_id = None
     
@@ -198,8 +232,9 @@ def create_app():
                     target_url += f"?{request.query_string.decode('utf-8', errors='ignore')}"
                 return redirect(target_url, code=301)
     
-    # Exempt static files from rate limiting
+    # Exempt static files and lightweight healthz probe from rate limiting
     limiter.exempt(app.view_functions['static'])
+    limiter.exempt(app.view_functions['healthz'])
 
     # Cache static assets aggressively in browser and Firebase Hosting CDN edge
     # so navigations do not re-fetch CSS/JS/images from Cloud Run on every page load.
@@ -218,6 +253,7 @@ def create_app():
     @app.context_processor
     def utility_processor():
         from datetime import datetime
+        from flask import session
         from flask_login import current_user
         
         is_syncing = False
@@ -225,9 +261,19 @@ def create_app():
             try:
                 from app.utils.enhanced_scraper import scraper_manager
                 account_id = current_user.cms_account.account_id
-                sync_status = scraper_manager.get_sync_status(account_id)
-                if sync_status and sync_status.get('is_syncing'):
-                    is_syncing = True
+                # Only hit persistent Firestore sync_status on sync/dashboard pages or when
+                # an active sync is known in memory/session — avoids a ~1s Firestore read on every page.
+                should_check_sync = (
+                    scraper_manager.has_active_sync(account_id)
+                    or bool(session.get('sync_in_progress'))
+                    or request.endpoint in ('main.dashboard', 'main.sync_screen')
+                )
+                if should_check_sync:
+                    sync_status = scraper_manager.get_sync_status(account_id)
+                    if sync_status and sync_status.get('is_syncing'):
+                        is_syncing = True
+                    elif session.get('sync_in_progress'):
+                        session.pop('sync_in_progress', None)
             except Exception as e:
                 app.logger.debug(f"Exception checking sync status: {e}")
                 
@@ -304,6 +350,14 @@ def create_app():
             app.logger.warning(f"[STARTUP] Failed to initialize LMS Dashboard API: {e}")
         
         if not config.is_local:
+            # Pre-warm HTTP/2 TLS 1.3 connection to primary Cloudflare edge worker asynchronously
+            if not os.environ.get('PYTEST_CURRENT_TEST'):
+                try:
+                    from app.utils.proxy_transport import prewarm_edge_connection
+                    prewarm_edge_connection()
+                except Exception:
+                    pass
+
             # Initialize Notification Scheduler
             app.logger.info("[STARTUP] Initializing Notification Scheduler...")
             try:
@@ -317,6 +371,24 @@ def create_app():
                 app.logger.warning(f"[STARTUP] Background notifications will not run automatically")
                 app.notification_scheduler = None
 
+            # Pre-warm Firestore gRPC channel, GCP metadata OAuth token, and kill-switch cache
+            # in the background so the first user request doesn't pay the ~2s cold client init penalty.
+            if not os.environ.get('PYTEST_CURRENT_TEST'):
+                def _prewarm_firestore_and_caches():
+                    try:
+                        from app.services.firestore_service import get_firestore_service
+                        fs = get_firestore_service()
+                        if fs and fs.is_available() and getattr(app, 'notification_scheduler', None):
+                            app.notification_scheduler.get_kill_switch_status(fresh=True)
+                    except Exception:
+                        pass
+
+                threading.Thread(
+                    target=_prewarm_firestore_and_caches,
+                    daemon=True,
+                    name="startup-firestore-prewarm",
+                ).start()
+
     # Set up user loader
     @login_manager.user_loader
     def load_user(user_id):
@@ -327,11 +399,22 @@ def create_app():
         from flask import session
 
         hosted = bool(os.environ.get('K_SERVICE'))
-        user = User.get(user_id, fresh=True) if hosted else User.get(user_id)
+        is_readonly_lms_api = (
+            hosted
+            and request.method == 'GET'
+            and request.path.startswith('/lms/api/')
+        )
+        user = None
+        from_readonly_cache = False
+        if is_readonly_lms_api:
+            user = User.get_readonly_cached(user_id, max_age_seconds=15.0)
+            from_readonly_cache = user is not None
+        if user is None:
+            user = User.get(user_id, fresh=True) if hosted else User.get(user_id)
         version = session.get('auth_version')
-        if not user or version != user.session_version:
-            return None
-        if hosted and not version:
+        if not user or version != user.session_version or (hosted and not version):
+            if hosted:
+                User.invalidate_readonly_cache(user_id)
             return None
         enrollments = {user.username}
         if user.cms_account:
@@ -339,7 +422,13 @@ def create_app():
         blacklist = get_blacklist_service()
         if all(testing_login_allowed(enrollment) and blacklist.is_allowed(enrollment)
                for enrollment in enrollments):
+            # Only cache verified users loaded during read-only GET requests so
+            # mutating POST routes never share an uncommitted User instance.
+            if hosted and request.method == 'GET' and not from_readonly_cache:
+                User.cache_readonly(user)
             return user
+        if hosted:
+            User.invalidate_readonly_cache(user_id)
         return None
     
     return app

@@ -49,6 +49,10 @@ def settings():
     is_production = current_app.config.get('IS_PRODUCTION', False)
 
     connector = current_app.extensions.get('lms_mcp')
+    if connector is None:
+        loader = current_app.extensions.get('lms_mcp_loader')
+        if callable(loader):
+            connector = loader()
     connections = []
     connector_available = False
     connector_url = connector.settings.resource if connector else None

@@ -1,4 +1,5 @@
 import os
+import threading
 import time
 import logging
 from app.services.firestore_service import get_firestore_service
@@ -25,13 +26,60 @@ class FirestoreProxyManager:
         self._local_state = None
         self._last_poll = 0
         self._poll_interval = 60  # Poll Firestore every 60 seconds
+        self._refresh_lock = threading.Lock()
+        self._refresh_inflight = False
+        self._state_version = 0
 
-    def _get_state(self) -> dict:
+    def _get_refresh_lock(self):
+        lock = getattr(self, '_refresh_lock', None)
+        if lock is None:
+            lock = threading.Lock()
+            self._refresh_lock = lock
+        return lock
+
+    def _refresh_state_async(self):
+        lock = self._get_refresh_lock()
+        with lock:
+            if getattr(self, '_refresh_inflight', False):
+                return
+            self._refresh_inflight = True
+            start_version = getattr(self, '_state_version', 0)
+
+        def _worker():
+            try:
+                if self.fs.is_available():
+                    state = self.fs.get_document(self.collection, self.doc_id, bypass_cache=True)
+                    with lock:
+                        # Discard stale background read if mark_dead/_save_state mutated state mid-flight
+                        if state and getattr(self, '_state_version', 0) == start_version:
+                            self._local_state = state
+                            self._last_poll = time.time()
+            except Exception as exc:
+                logger.debug(f"ProxyManager async state refresh failed: {exc}")
+            finally:
+                with lock:
+                    self._refresh_inflight = False
+
+        threading.Thread(target=_worker, daemon=True, name="proxy-state-refresh").start()
+
+    def _get_state(self, *, sync: bool = False) -> dict:
         """Fetch the latest proxy state from Firestore or initialize it."""
         now = time.time()
         
         # Use local cache if fresh
         if self._local_state and (now - self._last_poll) < self._poll_interval:
+            return self._local_state
+
+        # In hosted production/testing, never block cold requests on a cross-continent
+        # Firestore read for proxy_state; use optimistic defaults and refresh asynchronously.
+        if not sync and not os.environ.get('PYTEST_CURRENT_TEST') and self.fs.is_available():
+            if not self._local_state:
+                self._local_state = {
+                    "workers": list(proxy_workers()),
+                    "dead_workers": {}
+                }
+            self._last_poll = now
+            self._refresh_state_async()
             return self._local_state
 
         state = None
@@ -51,8 +99,10 @@ class FirestoreProxyManager:
 
     def _save_state(self, state: dict):
         """Save the updated proxy state to Firestore."""
-        self._local_state = state
-        self._last_poll = time.time()
+        with self._get_refresh_lock():
+            self._state_version = getattr(self, '_state_version', 0) + 1
+            self._local_state = state
+            self._last_poll = time.time()
         if self.fs.is_available():
             self.fs.save_document(self.collection, self.doc_id, state)
 
@@ -134,7 +184,7 @@ class FirestoreProxyManager:
         """
         Circuit breaker trips! Mark the worker as dead and set a cooldown timer.
         """
-        state = self._get_state()
+        state = self._get_state(sync=True)
         dead_workers = state.get("dead_workers", {})
         
         # Put worker in timeout for 15 minutes

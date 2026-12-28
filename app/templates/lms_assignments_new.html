@@ -177,9 +177,17 @@
 {% endblock %}
 
 {% block extra_css %}
+{% if load_via_ajax and not initial_options %}
+<script>
+    window.__EARLY_ASSIGNMENT_OPTIONS__ = fetch('/lms/api/assignments/options', { credentials: 'same-origin' })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .catch(function () { return null; });
+</script>
+{% endif %}
 <!-- TomSelect for premium combo boxes -->
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
 <link href="https://cdn.jsdelivr.net/npm/tom-select@2.2.2/dist/css/tom-select.css" rel="stylesheet">
-<script src="https://cdn.jsdelivr.net/npm/tom-select@2.2.2/dist/js/tom-select.complete.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/tom-select@2.2.2/dist/js/tom-select.complete.min.js" defer></script>
 <style>
     /* TomSelect Premium Overrides */
     .ts-control {
@@ -917,13 +925,22 @@
     const ACTIVE_ACCOUNT_ID = {{ (active_account_id or '') | tojson }};
     const INITIAL_ASSIGNMENT_OPTIONS = {{ (initial_options or None) | tojson }};
 </script>
-<script src="{{ url_for('static', filename='js/lms_assignments_new.js') }}?v=4" fetchpriority="high"></script>
+<script src="{{ url_for('static', filename='js/lms_assignments_new.js') }}?v=5" fetchpriority="high"></script>
 <script>
     let currentAttempt = 1;
     const maxAttempts = 3;
     const attemptDelay = 3000;
-    const OPTIONS_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours (matches server options TTL)
+    const OPTIONS_CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 days stale-while-revalidate picker display
     const OPTIONS_CACHE_KEY = ACTIVE_ACCOUNT_ID ? `unitrack_lms_opts_v1:${ACTIVE_ACCOUNT_ID}:assignments` : null;
+
+    function consumeEarlyAssignmentOptions() {
+        const p = window.__EARLY_ASSIGNMENT_OPTIONS__;
+        if (p) {
+            window.__EARLY_ASSIGNMENT_OPTIONS__ = null;
+            return p;
+        }
+        return null;
+    }
 
     const STEPS = [
         ['step-connect', 15, 'Connecting to LMS...'],
@@ -994,8 +1011,8 @@
         const courseSelect = document.getElementById('courseSelect');
         if (!semesterSelect || !Array.isArray(semesters) || semesters.length === 0) return false;
 
-        // If user already chose a course while background refresh was running, do not disrupt selection
-        if (preserveIfSelected && courseSelect && courseSelect.value) {
+        // If user already switched semesters or chose a course while background refresh was running, do not disrupt selection
+        if (preserveIfSelected && (userTouchedPicker || (courseSelect && courseSelect.value))) {
             return true;
         }
 
@@ -1034,12 +1051,29 @@
         return true;
     }
 
+    let userTouchedPicker = false;
+
     document.addEventListener('DOMContentLoaded', function () {
+        const semEl = document.getElementById('semesterSelect');
+        const crsEl = document.getElementById('courseSelect');
+        if (semEl) semEl.addEventListener('change', () => { userTouchedPicker = true; });
+        if (crsEl) crsEl.addEventListener('change', () => { userTouchedPicker = true; });
         {% if load_via_ajax %}
-        // Fast path 1: Server already had options warm in memory
+        // Fast path 1: Server already had options warm in memory or persisted snapshot
         if (INITIAL_ASSIGNMENT_OPTIONS && Array.isArray(INITIAL_ASSIGNMENT_OPTIONS.semesters) && INITIAL_ASSIGNMENT_OPTIONS.semesters.length > 0) {
             applyOptionsToPicker(INITIAL_ASSIGNMENT_OPTIONS.semesters, INITIAL_ASSIGNMENT_OPTIONS.courses || []);
             writeCachedOptions(INITIAL_ASSIGNMENT_OPTIONS.semesters, INITIAL_ASSIGNMENT_OPTIONS.courses || []);
+            if (INITIAL_ASSIGNMENT_OPTIONS.from_persistent) {
+                fetch('/lms/api/assignments/options', { priority: 'low' })
+                    .then(res => (res.ok ? res.json() : null))
+                    .then(data => {
+                        if (data && data.success && Array.isArray(data.semesters) && data.semesters.length > 0) {
+                            writeCachedOptions(data.semesters, data.courses || []);
+                            applyOptionsToPicker(data.semesters, data.courses || [], { preserveIfSelected: true });
+                        }
+                    })
+                    .catch(() => {});
+            }
             return;
         }
 
@@ -1047,8 +1081,9 @@
         const cachedOpts = readCachedOptions();
         if (cachedOpts && Array.isArray(cachedOpts.courses) && cachedOpts.courses.length > 0) {
             applyOptionsToPicker(cachedOpts.semesters, cachedOpts.courses);
-            fetch('/lms/api/assignments/options', { priority: 'low' })
-                .then(res => (res.ok ? res.json() : null))
+            const revalidatePromise = consumeEarlyAssignmentOptions() || fetch('/lms/api/assignments/options', { priority: 'low' })
+                .then(res => (res.ok ? res.json() : null));
+            Promise.resolve(revalidatePromise)
                 .then(data => {
                     if (data && data.success && Array.isArray(data.semesters) && data.semesters.length > 0) {
                         writeCachedOptions(data.semesters, data.courses || []);
@@ -1077,12 +1112,25 @@
     }
 
     function loadSemesterOptions() {
-        fetch('/lms/api/assignments/options')
-            .then(response => {
+        const earlyPromise = consumeEarlyAssignmentOptions();
+        const dataPromise = earlyPromise
+            ? Promise.resolve(earlyPromise).then(data => {
+                if (data) {
+                    setStep(1); // fetching semesters
+                    return data;
+                }
+                return fetch('/lms/api/assignments/options').then(response => {
+                    if (!response.ok) throw new Error('Server error: ' + response.status);
+                    setStep(1);
+                    return response.json();
+                });
+            })
+            : fetch('/lms/api/assignments/options').then(response => {
                 if (!response.ok) throw new Error('Server error: ' + response.status);
                 setStep(1); // fetching semesters
                 return response.json();
-            })
+            });
+        dataPromise
             .then(data => {
                 if (data.success && data.semesters && data.semesters.length > 0) {
                     setStep(2); // loading assignments

@@ -294,6 +294,17 @@ document.addEventListener('DOMContentLoaded', function() {
         }
     }
     
+    function getSelectedCourseName(course) {
+        if (tsCourse && tsCourse.options && tsCourse.options[course]) {
+            return String(tsCourse.options[course].text || '').trim();
+        }
+        if (courseSelect) {
+            const opt = Array.from(courseSelect.options || []).find(o => o.value === course);
+            if (opt) return String(opt.textContent || opt.text || '').trim();
+        }
+        return '';
+    }
+
     function loadLectureNotes(semester, course, forceRefresh = false) {
         // Hide all states
         hideAllStates();
@@ -308,12 +319,14 @@ document.addEventListener('DOMContentLoaded', function() {
         // Store current selection
         currentSemester = semester;
         currentCourse = course;
+        const courseName = getSelectedCourseName(course);
 
         // If force refresh, use the original blocking fetch endpoint
         if (forceRefresh) {
             const url = new URL('/lms/api/lecture-notes/fetch', window.location.origin);
             if (semester) url.searchParams.append('semester', semester);
             url.searchParams.append('course', course);
+            if (courseName) url.searchParams.append('course_name', courseName);
             url.searchParams.append('refresh', 'true');
 
             fetch(url)
@@ -349,6 +362,7 @@ document.addEventListener('DOMContentLoaded', function() {
         const url = new URL('/lms/api/lecture-notes/data', window.location.origin);
         if (semester) url.searchParams.append('semester', semester);
         url.searchParams.append('course', course);
+        if (courseName) url.searchParams.append('course_name', courseName);
 
         fetch(url)
             .then(async response => {
@@ -377,6 +391,7 @@ document.addEventListener('DOMContentLoaded', function() {
                     const refreshUrl = new URL('/lms/api/lecture-notes/fetch', window.location.origin);
                     if (semester) refreshUrl.searchParams.append('semester', semester);
                     refreshUrl.searchParams.append('course', course);
+                    if (courseName) refreshUrl.searchParams.append('course_name', courseName);
                     refreshUrl.searchParams.append('refresh', 'true');
                     fetch(refreshUrl, { priority: 'low' })
                         .then(r => r.json())
@@ -609,6 +624,10 @@ document.addEventListener('DOMContentLoaded', function() {
 
         if (downloadAllBtn) downloadAllBtn.style.display = hasFiles ? 'inline-flex' : 'none';
         syncLectureSelectionFromDom();
+        if (hasFiles && lectureDownloadOrigin) {
+            // Pre-warm the download Worker compatibility probe while the user views the table.
+            ensureLectureDownloadProxy().catch(() => {});
+        }
         
         // Show table with fade-in-scale
         lectureNotesContainer.classList.remove('animate-fade-in-scale');

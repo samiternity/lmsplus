@@ -244,11 +244,13 @@ document.addEventListener('DOMContentLoaded', function () {
         
         currentSemester = semester;
         currentCourse = course;
+        const selectedCourseText = (courseSelect?.options?.[courseSelect.selectedIndex]?.text || '').trim();
 
         // If force refresh, use the original blocking fetch endpoint
         if (forceRefresh) {
             let url = `/lms/api/assignments/fetch?course=${encodeURIComponent(course)}&refresh=true`;
             if (semester) url += `&semester=${encodeURIComponent(semester)}`;
+            if (selectedCourseText) url += `&course_name=${encodeURIComponent(selectedCourseText)}`;
 
             fetch(url)
                 .then(response => response.json())
@@ -271,6 +273,7 @@ document.addEventListener('DOMContentLoaded', function () {
         // Stale-while-revalidate: get cached data immediately, refresh in background
         let url = `/lms/api/assignments/data?course=${encodeURIComponent(course)}`;
         if (semester) url += `&semester=${encodeURIComponent(semester)}`;
+        if (selectedCourseText) url += `&course_name=${encodeURIComponent(selectedCourseText)}`;
 
         fetch(url)
             .then(response => response.json())
@@ -292,6 +295,7 @@ document.addEventListener('DOMContentLoaded', function () {
                     showRefreshingBadge('assignments');
                     let refreshUrl = `/lms/api/assignments/fetch?course=${encodeURIComponent(course)}&refresh=true`;
                     if (semester) refreshUrl += `&semester=${encodeURIComponent(semester)}`;
+                    if (selectedCourseText) refreshUrl += `&course_name=${encodeURIComponent(selectedCourseText)}`;
                     fetch(refreshUrl, { priority: 'low' })
                         .then(r => r.json())
                         .then(fresh => {
