@@ -156,7 +156,7 @@ def _get_active_account_id_from_session():
 
 def _resume_connector_consent(fallback):
     request_id = session.pop('mcp_consent_request', None)
-    if request_id and current_app.extensions.get('lms_mcp'):
+    if request_id and (current_app.extensions.get('lms_mcp') or current_app.extensions.get('lms_mcp_loader')):
         return url_for('assignment_connector.consent', request=request_id)
     return fallback
 
@@ -331,6 +331,7 @@ def login():
 
                     # Spawn staged background ingestion for /sync animated stepper
                     scraper_manager.start_staged_atomic_ingestion(user_obj.cms_account, atomic_bundle)
+                    session['sync_in_progress'] = True
                 else:
                     logger.info(f"Ingesting pre-fetched atomic bundle directly for returning user {username}")
                     scraper_manager.ingest_atomic_bundle(
@@ -347,6 +348,7 @@ def login():
                         user_obj.cms_account,
                         data_types=['profile', 'timetable', 'attendance', 'community_service', 'gpa', 'assignments']
                     )
+                    session['sync_in_progress'] = True
                 except Exception as e:
                     logger.warning(f"Error during initial data scrape: {e}")
             
@@ -570,6 +572,7 @@ def logout_account():
 
     if is_last:
         # No accounts left — full session logout (but keep user record)
+        User.invalidate_readonly_cache(current_user.get_id())
         session.clear()
         logout_user()
         return jsonify({
@@ -606,6 +609,7 @@ def logout_account():
 @limiter.limit("5 per minute")
 def logout():
     """Sign out and clear session. User can log back in without re-scraping data."""
+    User.invalidate_readonly_cache(current_user.get_id())
     session.clear()
     logout_user()
     return redirect(url_for('auth.login'))

@@ -5,7 +5,6 @@ from flask_login import current_user, login_required
 
 from app.utils.session_auth import is_account_authenticated
 from lms_mcp.core import ConnectorError
-from lms_mcp.runtime import user_accounts
 
 
 connector_bp = Blueprint('assignment_connector', __name__)
@@ -13,12 +12,17 @@ connector_bp = Blueprint('assignment_connector', __name__)
 
 def runtime():
     configured = current_app.extensions.get('lms_mcp')
+    if configured is None:
+        loader = current_app.extensions.get('lms_mcp_loader')
+        if callable(loader):
+            configured = loader()
     if not configured:
         abort(404)
     return configured
 
 
 def eligible_accounts(configured):
+    from lms_mcp.runtime import user_accounts
     return {key: account for key, account in user_accounts(current_user).items()
             if configured.settings.allows_account(key) and is_account_authenticated(key)}
 

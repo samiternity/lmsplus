@@ -25,6 +25,35 @@ except ImportError:
 
 _http2_client = None
 _http2_client_lock = threading.Lock()
+_prewarm_started = False
+_prewarm_lock = threading.Lock()
+
+
+def prewarm_edge_connection():
+    """Establish a pooled HTTP/2 TLS 1.3 connection to the primary Cloudflare Worker asynchronously."""
+    global _prewarm_started
+    if not _HTTP2_AVAILABLE or os.environ.get("USE_HTTP2_PROXY", "true").lower() == "false":
+        return
+    with _prewarm_lock:
+        if _prewarm_started:
+            return
+        _prewarm_started = True
+
+    def _warm():
+        try:
+            primary_origin = next(
+                (origin for provider, origin, _, _, _ in _configured() if provider == "WORKER"),
+                None,
+            )
+            if not primary_origin:
+                return
+            client = _get_http2_client()
+            if client is not None:
+                client.request("OPTIONS", f"{primary_origin}/", timeout=5.0)
+        except Exception:
+            pass
+
+    threading.Thread(target=_warm, daemon=True, name="edge-h2-prewarm").start()
 
 
 def _get_http2_client():

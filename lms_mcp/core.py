@@ -9,7 +9,16 @@ from dataclasses import dataclass
 from threading import Lock
 from urllib.parse import urlsplit
 
-from lms_mcp.probe import checked_origin
+
+def checked_origin(value):
+    parsed = urlsplit(value)
+    local = parsed.hostname in ("localhost", "127.0.0.1", "[::1]", "::1")
+    if (parsed.scheme != "https" and not (local and parsed.scheme == "http")) or (
+        not parsed.netloc or parsed.username or parsed.password or parsed.query
+        or parsed.fragment or parsed.path not in ("", "/")
+    ):
+        raise ValueError("Probe origins must be HTTPS origins without paths or credentials")
+    return value.rstrip("/")
 
 
 SCOPE = "assignments:read"

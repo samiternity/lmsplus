@@ -9,6 +9,7 @@ import shutil
 import uuid
 import time
 import stat
+import threading
 from datetime import datetime, timezone
 from werkzeug.security import generate_password_hash, check_password_hash
 from cryptography.fernet import Fernet
@@ -157,6 +158,10 @@ class AccountManager:
                 save_result = self.save_users(users)
                 
                 # Also remove from Firestore if available
+                try:
+                    User.invalidate_readonly_cache(user_id)
+                except Exception:
+                    pass
                 try:
                     from app.services.firestore_service import get_firestore_service
                     fs = get_firestore_service()
@@ -663,13 +668,18 @@ class CMSAccount:
     
     @property
     def fetched_name(self):
-        """Get the actual name from the scraped profile via data_manager if available"""
+        """Get student display name, preferring student_name on the User doc (0 Firestore reads)."""
+        bad_names = {'bahria university', 'student profile', 'student details'}
+        stored_name = (self.student_name or '').strip()
+        if stored_name and stored_name.lower() not in bad_names and stored_name != (self.cms_username or '').strip():
+            return stored_name.title()
         try:
             from app.utils.data_manager import data_manager
             profile_data = data_manager.load_account_data(self.account_id, 'profile')
             if profile_data:
-                name = profile_data.get('name')
-                if name:
+                name = (profile_data.get('name') or '').strip()
+                if name and name.lower() not in bad_names:
+                    self.student_name = name
                     return name.title()
         except Exception:
             pass
@@ -725,6 +735,72 @@ class User(UserMixin):
     3. Re-enable add_account, remove_account, switch_account routes
     4. Implement proper session isolation for multi-account
     """
+
+    # Short-TTL process-local cache for read-only GET /lms/api/* load_user checks.
+    # Invalidated immediately on User.save(), logout, revocation, or account deletion.
+    _readonly_user_cache = {}
+    _readonly_user_cache_lock = threading.Lock()
+    _last_active_inflight = set()
+    _last_active_lock = threading.Lock()
+
+    @classmethod
+    def get_readonly_cached(cls, user_id: str, max_age_seconds: float = 15.0):
+        if not user_id:
+            return None
+        with cls._readonly_user_cache_lock:
+            entry = cls._readonly_user_cache.get(user_id)
+            if not entry:
+                return None
+            cached_at, user_obj = entry
+            if (time.monotonic() - cached_at) >= max_age_seconds:
+                cls._readonly_user_cache.pop(user_id, None)
+                return None
+            return user_obj
+
+    @classmethod
+    def cache_readonly(cls, user_obj):
+        if not user_obj or not getattr(user_obj, 'id', None):
+            return
+        with cls._readonly_user_cache_lock:
+            if len(cls._readonly_user_cache) > 2000:
+                cls._readonly_user_cache.clear()
+            cls._readonly_user_cache[user_obj.id] = (time.monotonic(), user_obj)
+
+    @classmethod
+    def invalidate_readonly_cache(cls, user_id: str = None):
+        with cls._readonly_user_cache_lock:
+            if user_id is None:
+                cls._readonly_user_cache.clear()
+            else:
+                cls._readonly_user_cache.pop(user_id, None)
+
+    def update_last_active_async(self, iso_ts: str):
+        """Update last_active_at without blocking the HTTP request on a full User.save()."""
+        self.last_active_at = iso_ts
+        user_id = self.id
+        if os.environ.get('PYTEST_CURRENT_TEST'):
+            self.save()
+            return
+
+        with self._last_active_lock:
+            if user_id in self._last_active_inflight:
+                return
+            self._last_active_inflight.add(user_id)
+
+        def _persist():
+            try:
+                fs = User._get_firestore()
+                if fs:
+                    fs.save_document('users', user_id, {'last_active_at': iso_ts}, merge=True)
+                else:
+                    self.save()
+            except Exception as exc:
+                logger.debug(f"Async last_active_at update failed for {user_id}: {exc}")
+            finally:
+                with self._last_active_lock:
+                    self._last_active_inflight.discard(user_id)
+
+        threading.Thread(target=_persist, daemon=True, name=f"last-active-{user_id}").start()
     
     def __init__(self, id, username, email, password_hash=None, 
                  cms_account=None, account_id=None,
@@ -1185,6 +1261,7 @@ class User(UserMixin):
     def save(self):
         """Save user data - saves to both Firestore and local"""
         try:
+            User.invalidate_readonly_cache(self.id)
             user_dict = self.to_dict()
             
             # Save to local JSON

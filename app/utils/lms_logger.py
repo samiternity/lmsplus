@@ -44,6 +44,25 @@ def resolve_enrollment(account_id: Optional[str]) -> Optional[str]:
         _account_enrollment_cache[account_str] = account_str
         return account_str
 
+    # Fast path: use Flask request context (0 Firestore queries) before falling back to DB
+    try:
+        from flask import has_request_context, g
+        if has_request_context():
+            from flask_login import current_user
+            if getattr(current_user, 'is_authenticated', False):
+                cms_acc = getattr(current_user, 'cms_account', None)
+                if cms_acc and getattr(cms_acc, 'account_id', None) == account_str and getattr(cms_acc, 'cms_username', None):
+                    enrollment = str(cms_acc.cms_username).strip()
+                    _account_enrollment_cache[account_str] = enrollment
+                    return enrollment
+            g_cms = getattr(g, 'cms_id', None)
+            if g_cms and getattr(current_user, 'account_id', None) == account_str:
+                enrollment = str(g_cms).strip()
+                _account_enrollment_cache[account_str] = enrollment
+                return enrollment
+    except Exception:
+        pass
+
     try:
         from app.models.account import User
         user = User.get_by_account_id(account_str)

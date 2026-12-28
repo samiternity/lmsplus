@@ -347,8 +347,11 @@ def before_lms_request():
                 should_update = True
                 
         if should_update:
-            current_user.last_active_at = now.isoformat()
-            current_user.save()
+            if hasattr(current_user, 'update_last_active_async'):
+                current_user.update_last_active_async(now.isoformat())
+            else:
+                current_user.last_active_at = now.isoformat()
+                current_user.save()
     except Exception as e:
         logger.error(f"Failed to update last_active_at: {e}")
     
@@ -592,8 +595,10 @@ def assignments_new():
         
         logger.info(f"Loading assignments page for account {account_id}")
         
-        # Render page immediately; pre-hydrate dropdown options when already warm in memory
+        # Render page immediately; pre-hydrate dropdown options from RAM or 14-day persistent cache
         initial_options = lms_service.get_cached_options(account_id, 'assignments')
+        if not current_app.config.get('TESTING') and not lms_service.scraper_service.has_warm_session(account_id):
+            lms_service.start_options_prefetch(account_id, 'assignments', cms_account=current_user.get_active_account())
         return render_template('lms_assignments_new.html',
                              available_semesters=[],
                              available_courses=[],
@@ -625,8 +630,10 @@ def lecture_notes():
         
         logger.info(f"Loading lecture notes page for account {account_id}")
         
-        # Render page immediately; pre-hydrate dropdown options when already warm in memory
+        # Render page immediately; pre-hydrate dropdown options from RAM or 14-day persistent cache
         initial_options = lms_service.get_cached_options(account_id, 'lecture_notes')
+        if not current_app.config.get('TESTING') and not lms_service.scraper_service.has_warm_session(account_id):
+            lms_service.start_options_prefetch(account_id, 'lecture_notes', cms_account=current_user.get_active_account())
         return render_template('lms_lecture_notes_new.html',
                              available_semesters=[],
                              available_courses=[],
@@ -652,6 +659,8 @@ def quizzes():
         flash('No active account found.', 'error')
         return redirect(url_for('main.dashboard'))
     initial_options = lms_service.get_cached_options(account_id, 'quizzes')
+    if not current_app.config.get('TESTING') and not lms_service.scraper_service.has_warm_session(account_id):
+        lms_service.start_options_prefetch(account_id, 'quizzes', cms_account=current_user.get_active_account())
     return render_template(
         'lms_quizzes.html',
         load_via_ajax=True,
@@ -706,6 +715,7 @@ def get_quizzes_courses():
 def get_quizzes_data():
     account_id = get_active_account_id()
     semester, course = request.args.get('semester'), request.args.get('course')
+    course_name = (request.args.get('course_name') or '').strip() or None
     if not account_id or not semester or not course:
         return jsonify(success=False, error='Active account, semester and course codes are required'), 400
     force_refresh = request.args.get('refresh', 'false').lower() == 'true'
@@ -723,7 +733,10 @@ def get_quizzes_data():
                 def refresh_quizzes():
                     result = {'done': True, 'data': None, 'error': None, 'account_id': account_id}
                     try:
-                        fresh = lms_service.get_quizzes_for_course(account_id, semester, course, force_refresh=True)
+                        kwargs = {'force_refresh': True}
+                        if course_name:
+                            kwargs['course_name'] = course_name
+                        fresh = lms_service.get_quizzes_for_course(account_id, semester, course, **kwargs)
                         result['data'] = [quiz.to_dict() for quiz in fresh]
                     except CMSSurveyRequiredError:
                         result.update(error='CMS_SURVEY_REQUIRED', survey_required=True)
@@ -746,7 +759,10 @@ def get_quizzes_data():
         if rows is None:
             with scraper_trace('lms_quizzes_fetch', account_id=account_id, route='/lms/api/quizzes/data') as trace:
                 trace.set_fields(course=course, semester=semester, force_refresh=force_refresh)
-                rows = lms_service.get_quizzes_for_course(account_id, semester, course, force_refresh=True)
+                kwargs = {'force_refresh': True}
+                if course_name:
+                    kwargs['course_name'] = course_name
+                rows = lms_service.get_quizzes_for_course(account_id, semester, course, **kwargs)
         data = [quiz.to_dict() for quiz in sorted(rows, key=lambda quiz: quiz.quiz_no)]
         return jsonify(success=True, quizzes=data, count=len(data), from_cache=from_cache,
                        is_stale=is_stale, task_id=task_id)
@@ -1144,6 +1160,7 @@ def fetch_assignments():
         # Get parameters
         semester_code = request.args.get('semester')
         course_code = request.args.get('course')
+        course_name = (request.args.get('course_name') or '').strip() or None
         force_refresh = request.args.get('refresh', 'false').lower() == 'true'
         
         if not course_code:
@@ -1154,12 +1171,14 @@ def fetch_assignments():
         # Fetch assignments for the specific course
         with scraper_trace('lms_assignments_fetch', account_id=account_id, route='/lms/api/assignments/fetch') as trace:
             trace.set_fields(course=course_code, semester=semester_code, force_refresh=force_refresh)
-            assignments_list = lms_service.get_assignments_for_course(
-                account_id,
-                semester_code=semester_code,
-                course_code=course_code,
-                force_refresh=force_refresh
-            )
+            fetch_kwargs = {
+                'semester_code': semester_code,
+                'course_code': course_code,
+                'force_refresh': force_refresh,
+            }
+            if course_name:
+                fetch_kwargs['course_name'] = course_name
+            assignments_list = lms_service.get_assignments_for_course(account_id, **fetch_kwargs)
         
         # Sort by assignment number
         assignments_list.sort(key=lambda a: a.assignment_no or 0)
@@ -1206,6 +1225,7 @@ def fetch_lecture_notes():
         # Get parameters
         semester_code = request.args.get('semester')
         course_code = request.args.get('course')
+        course_name = (request.args.get('course_name') or '').strip() or None
         force_refresh = request.args.get('refresh', 'false').lower() == 'true'
         
         if not course_code:
@@ -1216,12 +1236,14 @@ def fetch_lecture_notes():
         # Fetch lecture notes for the specific course
         with scraper_trace('lms_lecture_notes_fetch', account_id=account_id, route='/lms/api/lecture-notes/fetch') as trace:
             trace.set_fields(course=course_code, semester=semester_code, force_refresh=force_refresh)
-            lecture_notes_list = lms_service.get_lecture_notes_for_course(
-                account_id,
-                semester_code=semester_code,
-                course_code=course_code,
-                force_refresh=force_refresh
-            )
+            fetch_kwargs = {
+                'semester_code': semester_code,
+                'course_code': course_code,
+                'force_refresh': force_refresh,
+            }
+            if course_name:
+                fetch_kwargs['course_name'] = course_name
+            lecture_notes_list = lms_service.get_lecture_notes_for_course(account_id, **fetch_kwargs)
         
         # Sort by week number
         lecture_notes_list.sort(key=lambda n: n.week_no or 0)
@@ -1318,6 +1340,7 @@ def get_assignments_data():
 
         semester_code = request.args.get('semester')
         course_code = request.args.get('course')
+        course_name = (request.args.get('course_name') or '').strip() or None
         if not course_code:
             return jsonify({'error': 'Course code is required'}), 400
 
@@ -1346,9 +1369,14 @@ def get_assignments_data():
         try:
             with scraper_trace('lms_assignments_data_miss', account_id=account_id, route='/lms/api/assignments/data') as trace:
                 trace.set_fields(course=course_code, semester=semester_code)
-                assignments_list = lms_service.get_assignments_for_course(
-                    account_id, semester_code=semester_code, course_code=course_code, force_refresh=True
-                )
+                fetch_kwargs = {
+                    'semester_code': semester_code,
+                    'course_code': course_code,
+                    'force_refresh': True,
+                }
+                if course_name:
+                    fetch_kwargs['course_name'] = course_name
+                assignments_list = lms_service.get_assignments_for_course(account_id, **fetch_kwargs)
         except Exception as scrape_err:
             logger.error(f"Synchronous assignments scrape failed: {scrape_err}", exc_info=True)
             return jsonify({'success': False, 'error': str(scrape_err)}), 500
@@ -1386,6 +1414,7 @@ def get_lecture_notes_data():
 
         semester_code = request.args.get('semester')
         course_code = request.args.get('course')
+        course_name = (request.args.get('course_name') or '').strip() or None
         if not course_code:
             return jsonify({'error': 'Course code is required'}), 400
 
@@ -1413,9 +1442,14 @@ def get_lecture_notes_data():
         try:
             with scraper_trace('lms_lecture_notes_data_miss', account_id=account_id, route='/lms/api/lecture-notes/data') as trace:
                 trace.set_fields(course=course_code, semester=semester_code)
-                notes_list = lms_service.get_lecture_notes_for_course(
-                    account_id, semester_code=semester_code, course_code=course_code, force_refresh=True
-                )
+                fetch_kwargs = {
+                    'semester_code': semester_code,
+                    'course_code': course_code,
+                    'force_refresh': True,
+                }
+                if course_name:
+                    fetch_kwargs['course_name'] = course_name
+                notes_list = lms_service.get_lecture_notes_for_course(account_id, **fetch_kwargs)
         except Exception as scrape_err:
             logger.error(f"Synchronous lecture notes scrape failed: {scrape_err}", exc_info=True)
             return jsonify({'success': False, 'error': str(scrape_err)}), 500

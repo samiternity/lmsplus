@@ -160,14 +160,12 @@ class LMSScraperService:
         return session
 
     def _configure_session(self, session: requests.Session, account_id: str) -> requests.Session:
-        """Attach pooled HTTP keep-alive adapter, default headers, and worker assignment."""
+        """Attach pooled HTTP keep-alive adapter and default headers (worker_url is resolved lazily in _proxy)."""
         adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
         session.mount('https://', adapter)
         session.mount('http://', adapter)
         session.account_id = account_id
         session.headers.update(self.request_config['headers'])
-        if not getattr(session, 'worker_url', None):
-            session.worker_url = self._select_worker(account_id)
         return session
 
     def _monitored_request(self, session, method, url, **kwargs):
@@ -221,7 +219,13 @@ class LMSScraperService:
         """
         worker_url = getattr(session, 'worker_url', None) if session else None
         if not worker_url:
-            worker_url = self._select_worker("unknown")
+            acct_key = getattr(session, 'account_id', None) if session else None
+            worker_url = self._select_worker(acct_key or "unknown")
+            if session is not None:
+                try:
+                    session.worker_url = worker_url
+                except Exception:
+                    pass
 
         if url.startswith(worker_url):
             proxy_url = url
@@ -306,9 +310,30 @@ class LMSScraperService:
         with self._session_cache_lock:
             self._session_cache.pop(account_id, None)
 
+    _thread_local_cms = threading.local()
+
+    @classmethod
+    def has_warm_session(cls, account_id: str) -> bool:
+        """Pure RAM check: True when this worker already holds a fresh LMS session."""
+        return cls._get_cached_session_entry(account_id) is not None
+
+    @classmethod
+    def set_thread_cms_account(cls, account_id: str, cms_account) -> None:
+        """Temporarily bind an already-loaded CMSAccount on the current worker thread."""
+        cls._thread_local_cms.entry = (account_id, cms_account)
+
+    @classmethod
+    def clear_thread_cms_account(cls) -> None:
+        if hasattr(cls._thread_local_cms, 'entry'):
+            delattr(cls._thread_local_cms, 'entry')
+
     def _resolve_cms_account(self, account_id: str):
-        """Resolve CMSAccount preferring Flask current_user (0 Firestore reads) before User lookup."""
+        """Resolve CMSAccount preferring thread-local/Flask current_user (0 Firestore reads) before User lookup."""
         cms_account = None
+        tl_entry = getattr(self._thread_local_cms, 'entry', None)
+        if tl_entry and tl_entry[0] == account_id and tl_entry[1] is not None:
+            return tl_entry[1]
+
         try:
             from flask_login import current_user
             if current_user.is_authenticated:
@@ -2129,12 +2154,78 @@ class LMSScraperService:
             raise LMSParsingError('LMS did not return quiz courses. Please retry.')
         return self._extract_courses_from_dropdown(soup)
 
+    def _resolve_rotated_course_option(
+        self,
+        soup: BeautifulSoup,
+        course_code: str,
+        expected_course_name: Optional[str],
+    ) -> Optional[tuple]:
+        """Recover from Bahria LMS mid-semester token rotation by matching course_name.
+
+        Returns (fresh_semester_code_or_None, fresh_course_code) only when the
+        requested course_code is absent from the live <select id="courseId">
+        dropdown AND expected_course_name uniquely matches a live option.
+        """
+        if not expected_course_name or not str(expected_course_name).strip():
+            return None
+        course_select = soup.find('select', {'id': 'courseId'}) or soup.find('select', {'name': 'courseName'})
+        if not course_select:
+            return None
+        target_code = unquote(str(course_code or '').strip())
+        options = course_select.find_all('option')
+        if any(unquote(str(opt.get('value', '')).strip()) == target_code for opt in options):
+            return None
+
+        from app.utils.assignment_identity import normalize_label
+        expected = normalize_label(expected_course_name)
+        if not expected:
+            return None
+        named = [
+            opt for opt in options
+            if str(opt.get('value', '')).strip()
+            and normalize_label(opt.get_text(strip=True)) == expected
+        ]
+        if len(named) != 1:
+            return None
+        fresh_code = unquote(str(named[0].get('value', '')).strip())
+        if not fresh_code or fresh_code == target_code:
+            return None
+
+        fresh_semester = None
+        sem_select = soup.find('select', {'id': 'semesterId'}) or soup.find('select', {'name': 'semesterName'})
+        if sem_select:
+            sel_sem = sem_select.find('option', selected=True)
+            if sel_sem and str(sel_sem.get('value', '')).strip():
+                fresh_semester = unquote(str(sel_sem.get('value', '')).strip())
+            else:
+                for opt in sem_select.find_all('option'):
+                    val = str(opt.get('value', '')).strip()
+                    if val:
+                        fresh_semester = unquote(val)
+                        break
+        return fresh_semester, fresh_code
+
     def scrape_course_quizzes(self, account_id: str, semester_code: Optional[str],
-                              course_code: str) -> List[LMSQuiz]:
+                              course_code: str, *,
+                              expected_course_name: Optional[str] = None) -> List[LMSQuiz]:
         params = {'oc': course_code}
         if semester_code:
             params['s'] = semester_code
         soup = self._get_quizzes_soup(account_id, params)
+        rotated = self._resolve_rotated_course_option(soup, course_code, expected_course_name)
+        if rotated:
+            fresh_sem, fresh_code = rotated
+            log_info(
+                f"Recovered rotated quiz course token for '{expected_course_name}' ({course_code} -> {fresh_code})",
+                account_id=account_id,
+                operation="scrape_course_quizzes",
+            )
+            semester_code = fresh_sem or semester_code
+            course_code = fresh_code
+            retry_params = {'oc': course_code}
+            if semester_code:
+                retry_params['s'] = semester_code
+            soup = self._get_quizzes_soup(account_id, retry_params)
         course_info = self._extract_selected_course_info(soup, course_code)
         return self.parse_quiz_data(soup, course_info, semester_code)
 
@@ -2700,7 +2791,30 @@ class LMSScraperService:
             
             # Parse HTML
             soup = self._parse_html(response.text, self.assignments_url)
-            
+            if not strict and expected_course_name:
+                rotated = self._resolve_rotated_course_option(soup, course_code, expected_course_name)
+                if rotated:
+                    fresh_sem, fresh_code = rotated
+                    log_info(
+                        f"Recovered rotated assignments course token for '{expected_course_name}' ({course_code} -> {fresh_code})",
+                        account_id=account_id,
+                        operation="scrape_course_assignments",
+                    )
+                    semester_code = fresh_sem or semester_code
+                    course_code = fresh_code
+                    retry_params = {'oc': course_code}
+                    if semester_code:
+                        retry_params['s'] = semester_code
+                    response = self._fetch_lms_page(account_id, self.assignments_url, retry_params)
+                    if self._requires_cms_authentication(response):
+                        log_warning(
+                            f"Redirected to CMS login after rotated-token retry for course {course_code}",
+                            account_id=account_id,
+                            operation="scrape_course_assignments",
+                        )
+                        return []
+                    soup = self._parse_html(response.text, self.assignments_url)
+
             # Extract course information from the selected dropdown option
             if strict and response.status_code != 200:
                 raise LMSNetworkError('University assignment request failed')
@@ -2732,7 +2846,8 @@ class LMSScraperService:
             return []
     
     def scrape_course_lecture_notes(self, account_id: str, semester_code: Optional[str],
-                                   course_code: str) -> List[LMSLectureNote]:
+                                   course_code: str, *,
+                                   expected_course_name: Optional[str] = None) -> List[LMSLectureNote]:
         """
         Scrape lecture notes for a specific course.
         Mimics selecting a course from the dropdown on the original LMS site.
@@ -2741,6 +2856,7 @@ class LMSScraperService:
             account_id: Account ID for authentication
             semester_code: Semester code (e.g., 'MjAyNTM=')
             course_code: Course code (e.g., 'MTM2NjMz')
+            expected_course_name: Optional display name for rotated-token fallback
             
         Returns:
             List of LMSLectureNote objects
@@ -2770,6 +2886,29 @@ class LMSScraperService:
             
             # Parse HTML
             soup = self._parse_html(response.text, self.lecture_notes_url)
+            if expected_course_name:
+                rotated = self._resolve_rotated_course_option(soup, course_code, expected_course_name)
+                if rotated:
+                    fresh_sem, fresh_code = rotated
+                    log_info(
+                        f"Recovered rotated lecture notes course token for '{expected_course_name}' ({course_code} -> {fresh_code})",
+                        account_id=account_id,
+                        operation="scrape_course_lecture_notes",
+                    )
+                    semester_code = fresh_sem or semester_code
+                    course_code = fresh_code
+                    retry_params = {'oc': course_code}
+                    if semester_code:
+                        retry_params['s'] = semester_code
+                    response = self._fetch_lms_page(account_id, self.lecture_notes_url, retry_params)
+                    if self._requires_cms_authentication(response):
+                        log_warning(
+                            f"Redirected to CMS login after rotated-token retry for course {course_code}",
+                            account_id=account_id,
+                            operation="scrape_course_lecture_notes",
+                        )
+                        return []
+                    soup = self._parse_html(response.text, self.lecture_notes_url)
             
             # Extract course information from the selected dropdown option
             course_info = self._extract_selected_course_info(soup, course_code)

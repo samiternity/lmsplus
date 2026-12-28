@@ -14,10 +14,19 @@ document.addEventListener('DOMContentLoaded', function () {
     let watchdog = null;
     let optionsLoaded = false;
     let retry = loadOptions;
-    const OPTIONS_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+    const OPTIONS_CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
     const OPTIONS_CACHE_KEY = window.ACTIVE_ACCOUNT_ID
         ? `unitrack_lms_opts_v1:${window.ACTIVE_ACCOUNT_ID}:quizzes`
         : null;
+
+    function consumeEarlyQuizOptions() {
+        const p = window.__EARLY_QUIZ_OPTIONS__;
+        if (p) {
+            window.__EARLY_QUIZ_OPTIONS__ = null;
+            return p;
+        }
+        return null;
+    }
 
     function readCachedOptions() {
         if (!OPTIONS_CACHE_KEY || typeof localStorage === 'undefined') return null;
@@ -204,7 +213,16 @@ document.addEventListener('DOMContentLoaded', function () {
         resetCourseSelection();
         step(0);
         try {
-            const data = await request('/lms/api/quizzes/options', {}, token);
+            const early = consumeEarlyQuizOptions();
+            let data = early ? await early : null;
+            if (token !== generation) return;
+            if (data && (data.survey_required || data.error === 'CMS_SURVEY_REQUIRED')) {
+                window.showSurveyModal?.();
+                throw new Error('Complete the mandatory CMS surveys, then retry.');
+            }
+            if (!data || data.success === false || data.error) {
+                data = await request('/lms/api/quizzes/options', {}, token);
+            }
             if (token !== generation) return;
             if (!data.semesters?.length) throw new Error('LMS returned no semesters. Please retry.');
             step(1);
@@ -315,7 +333,11 @@ document.addEventListener('DOMContentLoaded', function () {
         startBusy();
         try {
             const path = '/lms/api/quizzes/' + (forceRefresh ? 'fetch' : 'data');
-            const data = await request(path, {semester, course, refresh: String(forceRefresh)}, token);
+            const selectedOption = courseSelect.options?.[courseSelect.selectedIndex];
+            const courseName = (selectedOption?.textContent || selectedOption?.text || '').trim();
+            const params = {semester, course, refresh: String(forceRefresh)};
+            if (courseName) params.course_name = courseName;
+            const data = await request(path, params, token);
             if (token !== generation) return;
             displayQuizzes(data.quizzes || []);
             if (data.is_stale && data.task_id) {
@@ -344,30 +366,41 @@ document.addEventListener('DOMContentLoaded', function () {
         window.INITIAL_QUIZ_OPTIONS.courses.length
     ) ? window.INITIAL_QUIZ_OPTIONS : null;
     const browserCached = serverPreloaded ? null : readCachedOptions();
-    if (serverPreloaded) {
-        writeCachedOptions(serverPreloaded.semesters, serverPreloaded.courses);
-        hydratePreloadedOptions(serverPreloaded.semesters, serverPreloaded.courses);
-    } else if (browserCached) {
-        hydratePreloadedOptions(browserCached.semesters, browserCached.courses);
-        // Silent background revalidation so stale tokens update without blocking the picker.
+    function startBackgroundRevalidation() {
         const initGen = generation;
         revalidateController = new AbortController();
         const bgSignal = revalidateController.signal;
         (async () => {
             try {
-                const url = new URL('/lms/api/quizzes/options', window.location.origin);
-                const resp = await fetch(url, {cache: 'no-store', signal: bgSignal});
-                if (!resp.ok) return;
-                const fresh = await resp.json();
+                const early = consumeEarlyQuizOptions();
+                let fresh = early ? await early : null;
+                if (!fresh && !bgSignal.aborted) {
+                    const url = new URL('/lms/api/quizzes/options', window.location.origin);
+                    const resp = await fetch(url, {cache: 'no-store', signal: bgSignal});
+                    if (!resp.ok) return;
+                    fresh = await resp.json();
+                }
                 if (fresh && fresh.success && Array.isArray(fresh.semesters) && fresh.semesters.length &&
                     Array.isArray(fresh.courses) && fresh.courses.length) {
                     writeCachedOptions(fresh.semesters, fresh.courses);
-                    if (generation === initGen && !courseSelect.value) {
+                    if (!bgSignal.aborted && generation === initGen && !courseSelect.value) {
                         hydratePreloadedOptions(fresh.semesters, fresh.courses, {preserveIfSelected: true});
                     }
                 }
             } catch {}
         })();
+    }
+
+    if (serverPreloaded) {
+        writeCachedOptions(serverPreloaded.semesters, serverPreloaded.courses);
+        hydratePreloadedOptions(serverPreloaded.semesters, serverPreloaded.courses);
+        if (serverPreloaded.from_persistent) {
+            startBackgroundRevalidation();
+        }
+    } else if (browserCached) {
+        hydratePreloadedOptions(browserCached.semesters, browserCached.courses);
+        // Silent background revalidation so stale tokens update without blocking the picker.
+        startBackgroundRevalidation();
     } else if (!optionsLoaded) {
         loadOptions();
     }

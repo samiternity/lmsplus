@@ -40,7 +40,6 @@
     <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=37">
 
     {% block extra_css %}{% endblock %}
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
 
 <body {% if current_user.is_authenticated %}data-user-authenticated{% endif %}>

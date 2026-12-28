@@ -4,6 +4,7 @@ import json
 import pickle
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Dict, Optional, Any, Tuple
 import logging
@@ -25,6 +26,21 @@ class LMSSessionManager:
     _mem_cache: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
     _mem_cache_lock = threading.Lock()
     _MEM_CACHE_TTL_SECONDS = 60.0
+    _persist_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lms-sess-save")
+    _persist_gen_lock = threading.Lock()
+    _persist_gen: Dict[str, int] = {}
+
+    @classmethod
+    def _bump_persist_gen(cls, account_id: str) -> int:
+        with cls._persist_gen_lock:
+            gen = cls._persist_gen.get(account_id, 0) + 1
+            cls._persist_gen[account_id] = gen
+            return gen
+
+    @classmethod
+    def _is_current_persist_gen(cls, account_id: str, gen: int) -> bool:
+        with cls._persist_gen_lock:
+            return cls._persist_gen.get(account_id, 0) == gen
 
     def __init__(self):
         self.session_timeout = timedelta(hours=2)  # Default session timeout
@@ -171,8 +187,21 @@ class LMSSessionManager:
             except OSError as cache_err:
                 logger.debug(f"Skipped local session file write for account {account_id}: {cache_err}")
             
-            self._save_to_firestore(account_id, session_data)
             self._set_mem_cached(account_id, session_data)
+            gen = self._bump_persist_gen(account_id)
+            if os.environ.get('PYTEST_CURRENT_TEST') or os.environ.get('SYNC_SESSION_PERSIST', 'false').lower() == 'true':
+                self._save_to_firestore(account_id, session_data)
+            else:
+                snapshot = dict(session_data)
+
+                def _persist_if_current(acct=account_id, snap=snapshot, expected_gen=gen):
+                    if self._is_current_persist_gen(acct, expected_gen):
+                        self._save_to_firestore(acct, snap)
+
+                try:
+                    self._persist_executor.submit(_persist_if_current)
+                except Exception:
+                    _persist_if_current()
             
             logger.info(f"Successfully stored {len(cookies)} {session_type} session cookies for account {account_id}")
             return True
@@ -504,6 +533,7 @@ class LMSSessionManager:
         """
         try:
             logger.info(f"Clearing session for account {account_id}")
+            self._bump_persist_gen(account_id)
             return self._cleanup_session_file(account_id)
             
         except Exception as e:

@@ -1,6 +1,9 @@
 # app/services/lms_service.py
 import logging
-from datetime import datetime, timedelta
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Any, Tuple
 import json
 import time
@@ -78,6 +81,15 @@ class LMSService:
     Coordinates authentication, scraping, file operations, and caching.
     """
     
+    # Shared bounded executors across all LMSService instances (prevents thread leaks)
+    _options_persist_lock = threading.Lock()
+    _options_persist_executor = ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="lms-opts-persist"
+    )
+    _options_prefetch_executor = ThreadPoolExecutor(
+        max_workers=4, thread_name_prefix="lms-opts-prefetch"
+    )
+
     def __init__(self, provided_cms_session=None):
         # Initialize component services
         self.auth_service = LMSAuthService()
@@ -96,6 +108,9 @@ class LMSService:
         # In-memory cache for quick access
         self._memory_cache = {}
         self._last_cleanup = datetime.now()
+        self._persisted_options_sig: Dict[Tuple[str, str], str] = {}
+        self._options_prefetch_lock = threading.Lock()
+        self._options_prefetch_futures: Dict[Tuple[str, str], Any] = {}
     
     def _get_user_and_cms_account(self, account_id: str):
         """
@@ -295,14 +310,210 @@ class LMSService:
             # Resurface original error if no cache available
             raise
     
+    _OPTIONS_PERSIST_MAX_AGE = timedelta(days=14)
+    _OPTIONS_PERSIST_REFRESH_AGE = timedelta(days=7)
+
+    def _options_cache_key(self, account_id: str, kind: str) -> str:
+        if kind == 'quizzes':
+            return self._get_cache_key(account_id, 'quizzes_options')
+        return f"{kind}_options:{account_id}"
+
+    @staticmethod
+    def _options_signature(options: Dict[str, Any]) -> str:
+        return json.dumps(
+            {
+                'semesters': options.get('semesters') or [],
+                'courses': options.get('courses') or [],
+            },
+            sort_keys=True,
+            separators=(',', ':'),
+        )
+
+    @classmethod
+    def _is_persisted_entry_fresh(cls, entry: Dict[str, Any], max_age: timedelta) -> bool:
+        updated_at = entry.get('updated_at')
+        if not isinstance(updated_at, str) or not updated_at:
+            return False
+        try:
+            ts = datetime.fromisoformat(updated_at.replace('Z', '+00:00'))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            return (datetime.now(timezone.utc) - ts) <= max_age
+        except ValueError:
+            return False
+
+    def _persist_options_now(self, account_id: str, kind: str, options: Dict[str, Any], sig: str) -> None:
+        try:
+            from app.utils.data_manager import data_manager
+            with self._options_persist_lock:
+                existing = data_manager.get_unified_dashboard(account_id) or {}
+                existing_opts = existing.get('lms_options') if isinstance(existing.get('lms_options'), dict) else {}
+                prev_entry = existing_opts.get(kind) if isinstance(existing_opts.get(kind), dict) else None
+                # Skip write only when content is identical AND updated_at is still comfortably fresh (<7d)
+                if (
+                    prev_entry
+                    and self._options_signature(prev_entry) == sig
+                    and self._is_persisted_entry_fresh(prev_entry, self._OPTIONS_PERSIST_REFRESH_AGE)
+                ):
+                    self._persisted_options_sig[(account_id, kind)] = sig
+                    return
+                merged_opts = dict(existing_opts)
+                merged_opts[kind] = {
+                    'semesters': list(options.get('semesters') or []),
+                    'courses': list(options.get('courses') or []),
+                    'updated_at': datetime.now(timezone.utc).isoformat(),
+                }
+                if data_manager.save_unified_dashboard(account_id, {'lms_options': merged_opts}, merge=True):
+                    self._persisted_options_sig[(account_id, kind)] = sig
+        except Exception as e:
+            logger.debug(f"Skipping persistent lms_options save for {account_id}/{kind}: {e}")
+
+    def _persist_options_async(self, account_id: str, kind: str, options: Dict[str, Any]) -> None:
+        if not account_id or kind not in ('assignments', 'lecture_notes', 'quizzes'):
+            return
+        if not options or not options.get('semesters'):
+            return
+        sig = self._options_signature(options)
+        if self._persisted_options_sig.get((account_id, kind)) == sig:
+            return
+        snapshot = {
+            'semesters': list(options.get('semesters') or []),
+            'courses': list(options.get('courses') or []),
+        }
+        if os.environ.get('PYTEST_CURRENT_TEST') or os.environ.get('SYNC_SESSION_PERSIST', '').lower() == 'true':
+            self._persist_options_now(account_id, kind, snapshot, sig)
+            return
+        try:
+            self._options_persist_executor.submit(self._persist_options_now, account_id, kind, snapshot, sig)
+        except Exception as e:
+            logger.debug(f"Could not schedule lms_options persist for {account_id}/{kind}: {e}")
+
+    def _load_persistent_options(self, account_id: str, kind: str) -> Optional[Dict[str, Any]]:
+        try:
+            from app.utils.data_manager import data_manager
+            doc = data_manager.get_unified_dashboard(account_id)
+            if not isinstance(doc, dict):
+                return None
+            lms_opts = doc.get('lms_options')
+            if not isinstance(lms_opts, dict):
+                return None
+            entry = lms_opts.get(kind)
+            if not isinstance(entry, dict):
+                return None
+            semesters = entry.get('semesters')
+            if not isinstance(semesters, list) or not semesters:
+                return None
+            updated_at = entry.get('updated_at')
+            if isinstance(updated_at, str) and updated_at:
+                try:
+                    ts = datetime.fromisoformat(updated_at.replace('Z', '+00:00'))
+                    if ts.tzinfo is None:
+                        ts = ts.replace(tzinfo=timezone.utc)
+                    if (datetime.now(timezone.utc) - ts) > self._OPTIONS_PERSIST_MAX_AGE:
+                        return None
+                except ValueError:
+                    pass
+            return {
+                'semesters': semesters,
+                'courses': entry.get('courses') if isinstance(entry.get('courses'), list) else [],
+                'from_persistent': True,
+            }
+        except Exception as e:
+            logger.debug(f"Could not read persistent lms_options for {account_id}/{kind}: {e}")
+            return None
+
+    def _consume_prefetch_future(self, account_id: str, kind: str) -> Optional[Dict[str, Any]]:
+        key = (account_id, kind)
+        with self._options_prefetch_lock:
+            fut = self._options_prefetch_futures.get(key)
+        if fut is None:
+            return None
+        try:
+            result = fut.result()
+            if isinstance(result, dict) and result.get('semesters'):
+                return result
+        except CMSSurveyRequiredError:
+            raise
+        except Exception as e:
+            logger.debug(f"Speculative options prefetch failed for {account_id}/{kind}, falling back: {e}")
+        finally:
+            with self._options_prefetch_lock:
+                if self._options_prefetch_futures.get(key) is fut and fut.done():
+                    self._options_prefetch_futures.pop(key, None)
+        return None
+
+    def start_options_prefetch(self, account_id: str, kind: str, cms_account=None) -> bool:
+        """Speculatively warm LMS session and dropdown options in a single-flight worker.
+
+        Called from HTML shell routes (/lms/lectures, /lms/assignments, /lms/quizzes)
+        when this process does not already hold a warm LMS session so the cold
+        CMS->LMS login overlaps with HTML download, JS parse, and CSS layout.
+        """
+        if not account_id or kind not in ('assignments', 'lecture_notes', 'quizzes'):
+            return False
+        ram_cached = self.get_cached_options(account_id, kind, allow_persistent=False)
+        if ram_cached and self.scraper_service.has_warm_session(account_id):
+            return False
+
+        key = (account_id, kind)
+        with self._options_prefetch_lock:
+            existing = self._options_prefetch_futures.get(key)
+            if existing is not None and not existing.done():
+                return True
+
+            if cms_account is not None and getattr(cms_account, 'cms_username', None):
+                try:
+                    from app.utils.lms_logger import register_account_enrollment
+                    register_account_enrollment(account_id, cms_account.cms_username)
+                except Exception:
+                    pass
+
+            def _worker():
+                if cms_account is not None:
+                    self.scraper_service.set_thread_cms_account(account_id, cms_account)
+                try:
+                    if kind == 'lecture_notes':
+                        options = self.scraper_service.get_lecture_notes_options(account_id)
+                    elif kind == 'assignments':
+                        options = self.scraper_service.get_assignments_options(account_id)
+                    else:
+                        options = self.scraper_service.get_quizzes_options(account_id)
+                    if isinstance(options, dict) and options.get('semesters'):
+                        self._memory_cache[self._options_cache_key(account_id, kind)] = (
+                            datetime.now() + timedelta(hours=6),
+                            options,
+                        )
+                        self._persist_options_async(account_id, kind, options)
+                    return options
+                finally:
+                    if cms_account is not None:
+                        self.scraper_service.clear_thread_cms_account()
+
+            fut = self._options_prefetch_executor.submit(_worker)
+            self._options_prefetch_futures[key] = fut
+
+        # Register done callback OUTSIDE _options_prefetch_lock so an already-finished
+        # Future invoking _cleanup synchronously on this thread cannot self-deadlock.
+        def _cleanup(_f):
+            with self._options_prefetch_lock:
+                if self._options_prefetch_futures.get(key) is _f:
+                    self._options_prefetch_futures.pop(key, None)
+
+        fut.add_done_callback(_cleanup)
+        return True
+
     def get_quizzes_options(self, account_id: str) -> Dict[str, Any]:
         key = self._get_cache_key(account_id, 'quizzes_options')
         cached = self._memory_cache.get(key)
         if cached and datetime.now() < cached[0]:
             return cached[1]
+        prefetched = self._consume_prefetch_future(account_id, 'quizzes')
+        if prefetched is not None:
+            return prefetched
         self._ensure_valid_session(account_id)
         options = self.scraper_service.get_quizzes_options(account_id)
         self._memory_cache[key] = (datetime.now() + timedelta(hours=6), options)
+        self._persist_options_async(account_id, 'quizzes', options)
         return options
 
     def get_quizzes_courses_for_semester(self, account_id: str, semester_code: str) -> List[Dict[str, str]]:
@@ -332,18 +543,24 @@ class LMSService:
         self._save_persistent_cache(entry)
 
     def get_quizzes_for_course(self, account_id: str, semester_code: Optional[str],
-                               course_code: str, force_refresh: bool = False) -> List[LMSQuiz]:
+                               course_code: str, force_refresh: bool = False,
+                               course_name: Optional[str] = None) -> List[LMSQuiz]:
         if not force_refresh:
             cached = self._get_cached_quizzes(account_id, semester_code, course_code)
             if cached is not None:
                 return cached
         self._ensure_valid_session(account_id)
-        quizzes = self.scraper_service.scrape_course_quizzes(account_id, semester_code, course_code)
+        if course_name:
+            quizzes = self.scraper_service.scrape_course_quizzes(
+                account_id, semester_code, course_code, expected_course_name=course_name
+            )
+        else:
+            quizzes = self.scraper_service.scrape_course_quizzes(account_id, semester_code, course_code)
         quizzes.sort(key=lambda quiz: quiz.quiz_no)
         self._cache_quizzes(account_id, quizzes, semester_code, course_code)
         return quizzes
 
-    def get_cached_options(self, account_id: str, kind: str) -> Optional[Dict[str, Any]]:
+    def get_cached_options(self, account_id: str, kind: str, allow_persistent: bool = True) -> Optional[Dict[str, Any]]:
         """Non-blocking lookup for cached semester/course dropdown options (0 upstream calls)."""
         if not account_id or kind not in ('assignments', 'lecture_notes', 'quizzes'):
             return None
@@ -353,11 +570,12 @@ class LMSService:
         else:
             cache_key = f"{kind}_options:{account_id}"
             cached = self._memory_cache.get(cache_key)
-        if not cached:
-            return None
-        expires_at, options = cached
-        if datetime.now() < expires_at and options and options.get('semesters'):
-            return options
+        if cached:
+            expires_at, options = cached
+            if datetime.now() < expires_at and options and options.get('semesters'):
+                return options
+        if allow_persistent:
+            return self._load_persistent_options(account_id, kind)
         return None
 
     @handle_service_errors("get_lecture_notes_options")
@@ -378,6 +596,10 @@ class LMSService:
                          account_id=account_id, operation="get_lecture_notes_options", source="cache")
                 return options
 
+        prefetched = self._consume_prefetch_future(account_id, 'lecture_notes')
+        if prefetched is not None:
+            return prefetched
+
         # Ensure valid session
         self._ensure_valid_session(account_id)
         
@@ -387,6 +609,7 @@ class LMSService:
         # Only cache if we actually got semesters — don't cache empty results
         if options.get('semesters'):
             self._memory_cache[cache_key] = (datetime.now() + timedelta(hours=6), options)
+            self._persist_options_async(account_id, 'lecture_notes', options)
         elif not options.get('semesters'):
             raise LMSServiceError("No semesters returned from LMS. The server may be temporarily unavailable.")
         
@@ -451,6 +674,11 @@ class LMSService:
                          account_id=account_id, operation="get_assignments_options", source="cache")
                 return options
 
+        if not force_refresh:
+            prefetched = self._consume_prefetch_future(account_id, 'assignments')
+            if prefetched is not None:
+                return prefetched
+
         # Ensure valid session
         self._ensure_valid_session(account_id)
         
@@ -460,6 +688,7 @@ class LMSService:
         # Only cache if we actually got semesters — don't cache empty results
         if options.get('semesters'):
             self._memory_cache[cache_key] = (datetime.now() + timedelta(hours=6), options)
+            self._persist_options_async(account_id, 'assignments', options)
         elif not options.get('semesters'):
             raise LMSServiceError("No semesters returned from LMS. The server may be temporarily unavailable.")
         
@@ -507,7 +736,8 @@ class LMSService:
     
     @handle_service_errors("get_assignments_for_course")
     def get_assignments_for_course(self, account_id: str, semester_code: Optional[str],
-                                   course_code: str, force_refresh: bool = False) -> List[LMSAssignment]:
+                                   course_code: str, force_refresh: bool = False,
+                                   course_name: Optional[str] = None) -> List[LMSAssignment]:
         """
         Get assignments for a specific course.
         Mimics selecting a course from the dropdown on the original LMS site.
@@ -543,9 +773,14 @@ class LMSService:
             self._ensure_valid_session(account_id)
             
             # Scrape assignments for the specific course
-            assignments = self.scraper_service.scrape_course_assignments(
-                account_id, semester_code, course_code
-            )
+            if course_name:
+                assignments = self.scraper_service.scrape_course_assignments(
+                    account_id, semester_code, course_code, expected_course_name=course_name
+                )
+            else:
+                assignments = self.scraper_service.scrape_course_assignments(
+                    account_id, semester_code, course_code
+                )
             
             # Cache the results
             self._cache_assignments(account_id, assignments, cache_key, None)
@@ -570,7 +805,8 @@ class LMSService:
     
     @handle_service_errors("get_lecture_notes_for_course")
     def get_lecture_notes_for_course(self, account_id: str, semester_code: Optional[str],
-                                    course_code: str, force_refresh: bool = False) -> List[LMSLectureNote]:
+                                    course_code: str, force_refresh: bool = False,
+                                    course_name: Optional[str] = None) -> List[LMSLectureNote]:
         """
         Get lecture notes for a specific course.
         Mimics selecting a course from the dropdown on the original LMS site.
@@ -606,9 +842,14 @@ class LMSService:
             self._ensure_valid_session(account_id)
             
             # Scrape lecture notes for the specific course
-            lecture_notes = self.scraper_service.scrape_course_lecture_notes(
-                account_id, semester_code, course_code
-            )
+            if course_name:
+                lecture_notes = self.scraper_service.scrape_course_lecture_notes(
+                    account_id, semester_code, course_code, expected_course_name=course_name
+                )
+            else:
+                lecture_notes = self.scraper_service.scrape_course_lecture_notes(
+                    account_id, semester_code, course_code
+                )
             
             # Cache the results
             self._cache_lecture_notes(account_id, lecture_notes, cache_key, None)
@@ -1311,6 +1552,8 @@ class LMSService:
             ]
             for key in keys_to_remove:
                 del self._memory_cache[key]
+            for kind in ('assignments', 'lecture_notes', 'quizzes'):
+                self._persisted_options_sig.pop((account_id, kind), None)
             
             # Clear persistent cache
             user, cms_account = self._get_user_and_cms_account(account_id)
@@ -1339,6 +1582,8 @@ class LMSService:
             ]
             for key in keys_to_remove:
                 del self._memory_cache[key]
+            for kind in ('assignments', 'lecture_notes', 'quizzes'):
+                self._persisted_options_sig.pop((account_id, kind), None)
             
             # Clear persistent assignments cache
             user = User.get(account_id)
@@ -1792,6 +2037,8 @@ class LMSService:
                              if key.startswith(f"{account_id}:lecture_notes")]
             for key in keys_to_remove:
                 del self._memory_cache[key]
+            for kind in ('assignments', 'lecture_notes', 'quizzes'):
+                self._persisted_options_sig.pop((account_id, kind), None)
             
             # Clear persistent lecture notes cache
             user = User.get(account_id)
