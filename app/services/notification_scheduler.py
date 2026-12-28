@@ -5,6 +5,8 @@ Processes users in 60 micro-batches (1 batch per minute) to gently distribute lo
 and bypass firewall/timeout limits while strictly staying within the Cloud Run Free Tier.
 """
 import logging
+import os
+import threading
 import time
 from datetime import datetime, timedelta
 from typing import Dict, Any
@@ -68,9 +70,14 @@ def get_current_batch_number() -> int:
 
 class NotificationScheduler:
     """Manages synchronous background notification checks."""
+
+    _KILL_SWITCH_CACHE_TTL = 300.0  # 5 minutes for non-blocking HTML template checks
     
     def __init__(self, app=None):
         self.app = app
+        self._kill_switch_lock = threading.Lock()
+        self._kill_switch_cache = None  # (monotonic_ts, status_dict)
+        self._kill_switch_refreshing = False
         
     def init_app(self, app):
         """Initialize with Flask app context"""
@@ -87,24 +94,72 @@ class NotificationScheduler:
             pass
         return None
 
-    def get_kill_switch_status(self) -> Dict[str, Any]:
-        """Check if the kill switch is active due to high free-tier usage."""
+    def _fetch_kill_switch_live(self) -> Dict[str, Any]:
         fs = self._get_firestore()
         if not fs:
-            # If no firestore, we can't reliably track across container restarts, 
-            # assume safe but log warning.
             return {'active': False, 'usage_seconds': 0}
-            
+
         doc = fs.get_document('system_config', 'usage_stats', bypass_cache=True)
         if not doc:
-            return {'active': False, 'usage_seconds': 0}
-            
-        current_month = datetime.now(pytz.UTC).strftime('%Y-%m')
-        stats = doc.get(current_month, {})
-        usage_seconds = stats.get('total_cpu_seconds', 0)
-        
-        active = usage_seconds >= FREE_TIER_HARD_STOP_SECONDS
-        return {'active': active, 'usage_seconds': usage_seconds}
+            result = {'active': False, 'usage_seconds': 0}
+        else:
+            current_month = datetime.now(pytz.UTC).strftime('%Y-%m')
+            stats = doc.get(current_month, {})
+            usage_seconds = stats.get('total_cpu_seconds', 0)
+            active = usage_seconds >= FREE_TIER_HARD_STOP_SECONDS
+            result = {'active': active, 'usage_seconds': usage_seconds}
+
+        lock = getattr(self, '_kill_switch_lock', None)
+        if lock is not None:
+            with lock:
+                self._kill_switch_cache = (time.monotonic(), dict(result))
+        return result
+
+    def _refresh_kill_switch_async(self) -> None:
+        lock = getattr(self, '_kill_switch_lock', None)
+        if lock is None:
+            return
+        with lock:
+            if getattr(self, '_kill_switch_refreshing', False):
+                return
+            self._kill_switch_refreshing = True
+
+        def _worker():
+            try:
+                self._fetch_kill_switch_live()
+            except Exception as exc:
+                logger.debug(f"Async kill-switch refresh failed: {exc}")
+            finally:
+                with lock:
+                    self._kill_switch_refreshing = False
+
+        threading.Thread(target=_worker, daemon=True, name="kill-switch-refresh").start()
+
+    def get_kill_switch_status(self, *, fresh: bool = True) -> Dict[str, Any]:
+        """Check if the kill switch is active due to high free-tier usage.
+
+        Scheduler runs use `fresh=True` (default) for authoritative enforcement.
+        HTML template context processors use `fresh=False` to read the 5-minute
+        in-memory cache without blocking page renders on a cross-continent read.
+        """
+        if not fresh:
+            lock = getattr(self, '_kill_switch_lock', None)
+            cached = None
+            if lock is not None:
+                with lock:
+                    cached = getattr(self, '_kill_switch_cache', None)
+            if cached is not None:
+                cached_at, status = cached
+                if (time.monotonic() - cached_at) < self._KILL_SWITCH_CACHE_TTL:
+                    return dict(status)
+                if not os.environ.get('PYTEST_CURRENT_TEST'):
+                    self._refresh_kill_switch_async()
+                    return dict(status)
+            elif not os.environ.get('PYTEST_CURRENT_TEST'):
+                self._refresh_kill_switch_async()
+                return {'active': False, 'usage_seconds': 0}
+
+        return self._fetch_kill_switch_live()
 
     def _log_free_tier_usage(self, duration_seconds: float):
         """Persistently log execution time to Firestore to enforce the kill switch."""

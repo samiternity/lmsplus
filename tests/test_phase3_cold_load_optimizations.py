@@ -669,3 +669,35 @@ def test_load_user_hosted_caches_get_lms_api_only(monkeypatch):
             assert loader("u-lu-1") is user
         assert len(get_calls) == 2 and get_calls[-1] == ("u-lu-1", True)
 
+
+def test_kill_switch_status_caches_non_fresh_and_refreshes_on_fresh(monkeypatch):
+    """HTML context (fresh=False) uses 5m in-memory cache; scheduler (fresh=True) reads Firestore live."""
+    from app.services.notification_scheduler import NotificationScheduler
+    import pytz
+
+    sched = NotificationScheduler()
+    month = datetime.now(pytz.UTC).strftime("%Y-%m")
+    fake_fs = MagicMock()
+    fake_fs.get_document.return_value = {month: {"total_cpu_seconds": 120}}
+
+    with patch.object(sched, "_get_firestore", return_value=fake_fs):
+        # Scheduler authoritative call (fresh=True) populates cache
+        s1 = sched.get_kill_switch_status(fresh=True)
+        assert s1 == {"active": False, "usage_seconds": 120}
+        assert fake_fs.get_document.call_count == 1
+
+        # HTML template call (fresh=False) hits cache with 0 Firestore reads
+        s2 = sched.get_kill_switch_status(fresh=False)
+        assert s2 == {"active": False, "usage_seconds": 120}
+        assert fake_fs.get_document.call_count == 1
+
+        # Cold non-pytest HTML call returns optimistic default immediately and refreshes async
+        sched._kill_switch_cache = None
+        monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+        with patch.object(sched, "_refresh_kill_switch_async") as mock_async:
+            s3 = sched.get_kill_switch_status(fresh=False)
+            assert s3 == {"active": False, "usage_seconds": 0}
+            mock_async.assert_called_once()
+            assert fake_fs.get_document.call_count == 1
+
+

@@ -1,6 +1,7 @@
 from flask import Flask, request, jsonify, flash, redirect, url_for
 from flask_login import LoginManager
 import os
+import threading
 from secrets import token_hex
 import logging
 from app.config import load_environment, get_config
@@ -369,6 +370,24 @@ def create_app():
                 app.logger.warning(f"[STARTUP] Failed to initialize Notification Scheduler: {e}")
                 app.logger.warning(f"[STARTUP] Background notifications will not run automatically")
                 app.notification_scheduler = None
+
+            # Pre-warm Firestore gRPC channel, GCP metadata OAuth token, and kill-switch cache
+            # in the background so the first user request doesn't pay the ~2s cold client init penalty.
+            if not os.environ.get('PYTEST_CURRENT_TEST'):
+                def _prewarm_firestore_and_caches():
+                    try:
+                        from app.services.firestore_service import get_firestore_service
+                        fs = get_firestore_service()
+                        if fs and fs.is_available() and getattr(app, 'notification_scheduler', None):
+                            app.notification_scheduler.get_kill_switch_status(fresh=True)
+                    except Exception:
+                        pass
+
+                threading.Thread(
+                    target=_prewarm_firestore_and_caches,
+                    daemon=True,
+                    name="startup-firestore-prewarm",
+                ).start()
 
     # Set up user loader
     @login_manager.user_loader

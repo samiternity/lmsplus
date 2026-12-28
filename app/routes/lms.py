@@ -268,7 +268,10 @@ def inject_lms_context():
     try:
         scheduler = getattr(current_app, 'notification_scheduler', None)
         if scheduler:
-            status = scheduler.get_kill_switch_status()
+            try:
+                status = scheduler.get_kill_switch_status(fresh=False)
+            except TypeError:
+                status = scheduler.get_kill_switch_status()
             kill_switch_active = status.get('active', False)
     except Exception as e:
         logger.error(f"Error checking kill switch in context processor: {e}")
